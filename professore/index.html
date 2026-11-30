@@ -66,7 +66,7 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
     if(btn){ var a = document.createElement("a"); a.className = "b"; a.textContent = btn; a.href = href; box.appendChild(a); }
   }
   var TITOLO = AREA === "r" ? "Area riservata" : "Area del professore";
-  if(P.get("esci")){ ls(KP, null); location.replace(VAI + "&accedi=1"); return; }   // «Cambia account»
+  if(P.get("esci")){ ls(KP, null); try { Object.keys(localStorage).forEach(function(k){ if(k.indexOf("sv_ac_") === 0) localStorage.removeItem(k); }); } catch(e){} location.replace(VAI + "&accedi=1"); return; }   // «Cambia account»
   if(AREA === "p" && !/^[A-Za-z0-9_-]{1,40}$/.test(LEZ)){ schermo(TITOLO, "Apri il link della lezione che ti è arrivato per email."); return; }
   if(!RE_PASS.test(ls(KP))){ location.replace(VAI); return; }   // prima volta su questo browser: il sito ti riconosce e torni qui
 
@@ -131,10 +131,20 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
     for(var i = 0; i < d.body.attributes.length; i++) bd.setAttribute(d.body.attributes[i].name, d.body.attributes[i].value);
     [].slice.call(d.body.childNodes).forEach(function(n){ metti(bd, n); });
   }
-  /* 5) apertura: una chiamata (chi sei + i dati per partire); se Google è pieno riprova da sola */
+  /* 5) apertura. La prima volta: una chiamata (chi sei + i dati per partire). Le volte dopo la pagina si apre SUBITO
+     con quello che serve per montarla (salvato qui, senza dati degli studenti) e chiede da sola i dati della lezione:
+     una chiamata a Google in meno. Una volta al giorno, in sottofondo, si rinfresca quel poco che è salvato. */
+  var KC = "sv_ac_" + AREA + KP.slice(4) + (AREA === "p" ? "_" + LEZ : "");
+  function salva(d){ try { var c = {}; for(var k in d) if(k !== "pre") c[k] = d[k]; c.pre = ""; c._t = Date.now(); c._p = ls(KP); ls(KC, JSON.stringify(c)); } catch(e){} }
+  var C = null; try { C = JSON.parse(ls(KC) || "null"); } catch(e){ C = null; }
+  if(C && C._p === ls(KP) && Date.now() - (C._t || 0) < 7 * 86400000){
+    monta(C);
+    if(Date.now() - C._t > 86400000) post(AREA === "r" ? "apriAdmin" : "apriProf", AREA === "r" ? [] : [LEZ]).then(salva, function(e){ if(e.codice === "NON_ADMIN" || e.codice === "NON_PROF") ls(KC, null); });
+    return;
+  }
   var t0 = Date.now(), giri = 0;
   (function prova(){
-    post(AREA === "r" ? "apriAdmin" : "apriProf", AREA === "r" ? [] : [LEZ]).then(monta, function(e){
+    post(AREA === "r" ? "apriAdmin" : "apriProf", AREA === "r" ? [] : [LEZ]).then(function(d){ salva(d); monta(d); }, function(e){
       var s = String(e.message || ""), certo = CERTO.test(s), rete = !certo && /NetworkError/.test(s);
       if(e.codice === "ACCESSO_SCADUTO") return;   // già mandato a rientrare
       if((certo || rete) && Date.now() - t0 < 120000){
