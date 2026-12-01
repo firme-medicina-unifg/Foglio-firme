@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf5';
+const VERSIONE = 'cf6';
 const STATO_MAX_MS = 3 * 60000;      // se il foglio non si fa sentire da 3 minuti, si passa tutto a Google
 const PASS_VALIDO_SEC = 1200;        // come PASS_VALIDO_SEC del foglio
 const MAX_FIRMA = 49000;
@@ -33,12 +33,13 @@ async function prepara(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS firme (id TEXT PRIMARY KEY, lez TEXT NOT NULL, email TEXT NOT NULL, ec TEXT NOT NULL, mat TEXT NOT NULL, disp TEXT, imp TEXT, nome TEXT, cognome TEXT, uscita TEXT, firma TEXT, ora INTEGER, t TEXT, d TEXT, idem TEXT, stato INTEGER DEFAULT 0, preso INTEGER DEFAULT 0, motivo TEXT)'),
     db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS firme_email ON firme (lez, ec)'),
     db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS firme_mat ON firme (lez, mat)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS firme_stato ON firme (stato, ora)'),
+    // cf6: niente indice sullo stato (ogni indice è una scrittura in più per firma); la tabella tiene solo le firme in attesa
+    db.prepare('DROP INDEX IF EXISTS firme_stato'),
     // le rifirme del contrappello (n = 1 o 2): stessa vita delle firme
     db.prepare('CREATE TABLE IF NOT EXISTS rifirme (id TEXT PRIMARY KEY, lez TEXT NOT NULL, n INTEGER NOT NULL, email TEXT NOT NULL, ec TEXT NOT NULL, mat TEXT NOT NULL, disp TEXT, imp TEXT, nome TEXT, cognome TEXT, firma TEXT, ora INTEGER, t TEXT, d TEXT, idem TEXT, stato INTEGER DEFAULT 0, preso INTEGER DEFAULT 0, motivo TEXT)'),
     db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS rifirme_email ON rifirme (lez, n, ec)'),
     db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS rifirme_mat ON rifirme (lez, n, mat)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS rifirme_stato ON rifirme (stato, ora)')
+    db.prepare('DROP INDEX IF EXISTS rifirme_stato')
   ]);
   PRONTO = true;
 }
@@ -445,22 +446,13 @@ async function sync(req, env) {
     if (q.stud) await salvaConf(env.DB, 'stud', JSON.stringify(q.stud));
     if (q.glob) await salvaConf(env.DB, 'glob', JSON.stringify(q.glob));
     if (q.stato) { q.stato.ts = Date.now(); await salvaConf(env.DB, 'stato', JSON.stringify(q.stato)); }
-    // firme rimaste «prese» da più di 5 minuti senza risposta: si riprendono
-    await env.DB.prepare('UPDATE firme SET stato = 0 WHERE stato = 1 AND preso < ?').bind(Date.now() - 300000).run();
+    // cf6: le firme in attesa si mandano senza segnarle come «prese» (una scrittura in meno ciascuna): se il foglio non
+    // risponde arrivano di nuovo al giro dopo, e il foglio le riconosce (stesso id / stessa email) senza scriverle due volte
     const max = Math.max(1, Math.min(400, +q.max || 200));
-    const r = await env.DB.prepare('SELECT id, lez, email, mat, disp, imp, nome, cognome, uscita, firma, ora, t, d FROM firme WHERE stato = 0 ORDER BY ora LIMIT ?').bind(max).all();
+    const r = await env.DB.prepare('SELECT id, lez, email, mat, disp, imp, nome, cognome, uscita, firma, ora, t, d FROM firme WHERE stato IN (0, 1) ORDER BY ora LIMIT ?').bind(max).all();
     const firme = r.results || [];
-    if (firme.length) {
-      const adesso = Date.now();
-      await env.DB.batch(firme.map(f => env.DB.prepare('UPDATE firme SET stato = 1, preso = ? WHERE id = ?').bind(adesso, f.id)));
-    }
-    await env.DB.prepare('UPDATE rifirme SET stato = 0 WHERE stato = 1 AND preso < ?').bind(Date.now() - 300000).run();
-    const r3 = await env.DB.prepare('SELECT id, lez, n, email, mat, disp, imp, nome, cognome, firma, ora, t, d FROM rifirme WHERE stato = 0 ORDER BY ora LIMIT ?').bind(max).all();
+    const r3 = await env.DB.prepare('SELECT id, lez, n, email, mat, disp, imp, nome, cognome, firma, ora, t, d FROM rifirme WHERE stato IN (0, 1) ORDER BY ora LIMIT ?').bind(max).all();
     const rifirme = r3.results || [];
-    if (rifirme.length) {
-      const adesso = Date.now();
-      await env.DB.batch(rifirme.map(f => env.DB.prepare('UPDATE rifirme SET stato = 1, preso = ? WHERE id = ?').bind(adesso, f.id)));
-    }
     const c2 = await conf(env.DB, true);
     return { ok: true, versione: VERSIONE, firme: firme, rifirme: rifirme, haSegreto: !!c2.segreto, studH: (c2.stud && c2.stud._h) || '', globH: (c2.glob && c2.glob._h) || '' };
   }
@@ -472,15 +464,18 @@ async function sync(req, env) {
   }
   if (q.op === 'fatto') {
     const ok = (q.ok || []).map(String), ko = (q.ko || []).filter(x => Array.isArray(x)), ancora = (q.ancora || []).map(String);
+    // cf6: insieme alla conferma arriva lo stato rifatto DOPO la scrittura (chi ha firmato lo sa già il foglio):
+    // così le firme scritte si cancellano subito, senza restare qui due giorni
+    if (q.stato && typeof q.stato === 'object') { q.stato.ts = Date.now(); await salvaConf(env.DB, 'stato', JSON.stringify(q.stato)); }
     const st = [];
     ancora.forEach(id => st.push(env.DB.prepare('UPDATE firme SET stato = 0 WHERE id = ? AND stato = 1').bind(id)));
-    ok.forEach(id => st.push(env.DB.prepare("UPDATE firme SET stato = 2, firma = '', t = '', d = '' WHERE id = ?").bind(id)));
+    ok.forEach(id => st.push(q.stato ? env.DB.prepare('DELETE FROM firme WHERE id = ?').bind(id) : env.DB.prepare("UPDATE firme SET stato = 2, firma = '', t = '', d = '' WHERE id = ?").bind(id)));
     ko.forEach(x => st.push(env.DB.prepare("UPDATE firme SET stato = 3, firma = '', t = '', d = '', motivo = ? WHERE id = ?").bind(String(x[1] || '').slice(0, 300), String(x[0]))));
     // dopo 2 giorni non serve più niente (servivano solo a dire «hai già firmato» prima del giro)
     st.push(env.DB.prepare('DELETE FROM firme WHERE stato >= 2 AND ora < ?').bind(Date.now() - 2 * 86400000));
     // le stesse risposte per le rifirme del contrappello (gli id iniziano con «r»)
     ancora.filter(id => id[0] === 'r').forEach(id => st.push(env.DB.prepare('UPDATE rifirme SET stato = 0 WHERE id = ? AND stato = 1').bind(id)));
-    ok.filter(id => id[0] === 'r').forEach(id => st.push(env.DB.prepare("UPDATE rifirme SET stato = 2, firma = '', t = '', d = '' WHERE id = ?").bind(id)));
+    ok.filter(id => id[0] === 'r').forEach(id => st.push(q.stato ? env.DB.prepare('DELETE FROM rifirme WHERE id = ?').bind(id) : env.DB.prepare("UPDATE rifirme SET stato = 2, firma = '', t = '', d = '' WHERE id = ?").bind(id)));
     ko.filter(x => String(x[0])[0] === 'r').forEach(x => st.push(env.DB.prepare("UPDATE rifirme SET stato = 3, firma = '', t = '', d = '', motivo = ? WHERE id = ?").bind(String(x[1] || '').slice(0, 300), String(x[0]))));
     st.push(env.DB.prepare('DELETE FROM rifirme WHERE stato >= 2 AND ora < ?').bind(Date.now() - 2 * 86400000));
     if (st.length) await env.DB.batch(st);
