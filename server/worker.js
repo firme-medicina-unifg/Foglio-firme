@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf3';
+const VERSIONE = 'cf4';
 const STATO_MAX_MS = 3 * 60000;      // se il foglio non si fa sentire da 3 minuti, si passa tutto a Google
 const PASS_VALIDO_SEC = 1200;        // come PASS_VALIDO_SEC del foglio
 const MAX_FIRMA = 49000;
@@ -33,7 +33,12 @@ async function prepara(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS firme (id TEXT PRIMARY KEY, lez TEXT NOT NULL, email TEXT NOT NULL, ec TEXT NOT NULL, mat TEXT NOT NULL, disp TEXT, imp TEXT, nome TEXT, cognome TEXT, uscita TEXT, firma TEXT, ora INTEGER, t TEXT, d TEXT, idem TEXT, stato INTEGER DEFAULT 0, preso INTEGER DEFAULT 0, motivo TEXT)'),
     db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS firme_email ON firme (lez, ec)'),
     db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS firme_mat ON firme (lez, mat)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS firme_stato ON firme (stato, ora)')
+    db.prepare('CREATE INDEX IF NOT EXISTS firme_stato ON firme (stato, ora)'),
+    // le rifirme del contrappello (n = 1 o 2): stessa vita delle firme
+    db.prepare('CREATE TABLE IF NOT EXISTS rifirme (id TEXT PRIMARY KEY, lez TEXT NOT NULL, n INTEGER NOT NULL, email TEXT NOT NULL, ec TEXT NOT NULL, mat TEXT NOT NULL, disp TEXT, imp TEXT, nome TEXT, cognome TEXT, firma TEXT, ora INTEGER, t TEXT, d TEXT, idem TEXT, stato INTEGER DEFAULT 0, preso INTEGER DEFAULT 0, motivo TEXT)'),
+    db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS rifirme_email ON rifirme (lez, n, ec)'),
+    db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS rifirme_mat ON rifirme (lez, n, mat)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS rifirme_stato ON rifirme (stato, ora)')
   ]);
   PRONTO = true;
 }
@@ -152,7 +157,7 @@ function giaFirmato(x, idem) {   // null = si può firmare; {ok:true} = la stess
 
 /* ---------------- verificaStudente: «i dati tornano?» prima di firmare ---------------- */
 async function verifica(env, c, tess, d) {
-  if (d.cp) return aGoogle('contrappello');
+  if (d.cp) return verificaCp(env, c, tess, d);
   const x = await controlli(env, c, tess, d);
   if (x.g) return aGoogle(x.g);
   const gia = giaFirmato(x, '');
@@ -196,6 +201,97 @@ async function invia(env, c, tess, d, arrivo) {
   return { ok: esito };
 }
 
+/* ---------------- contrappello (come cpAperto_, cpFirmabile_, giaInListaCp_, verificaCp_, inviaContrappello del foglio) ---------------- */
+const CP_DURATA_MAX_MS = 15 * 60000;
+function cpVoce(st, lezId, n) { return ((st.cp || {})[lezId] || []).find(x => x.n === +n) || null; }
+function cpAperto(c) { return !!c && !c.fine && Date.now() - c.inizio < CP_DURATA_MAX_MS; }
+function cpFirmabile(c) { return !!c && Date.now() < (c.fine || (c.inizio + CP_DURATA_MAX_MS)) + 3 * 60000; }
+/** La firma «normale» di questa persona per la lezione (foglio, dall'ultimo giro, oppure qui): {uscita} o null. */
+async function firmaNormale(env, st, lezId, ce, email, mat) {
+  const fm = (st.firmati || {})[lezId] || {};
+  const r = await env.DB.prepare('SELECT uscita FROM firme WHERE lez = ? AND (ec = ? OR mat = ?) LIMIT 1').bind(lezId, ce, mat || '-').all();
+  const qui = (r.results || [])[0];
+  if (qui) return { uscita: String(qui.uscita || '') };
+  if ((fm.e || {})[ce] || (fm.e || {})[email] || (mat && (fm.m || {})[mat])) return { uscita: String((fm.u || {})[ce] || '') };
+  return null;
+}
+function giaInLista(c, uscita) {   // uscita indicata prima del contrappello (+ margine): è già nella lista, non deve rifirmare
+  if (!uscita) return false;
+  const limite = minuti(roma(c.inizio).ora) + (typeof c.m === 'number' && c.m >= 0 ? c.m : 2);
+  return minuti(uscita) <= limite;
+}
+/** Tutti i controlli della rifirma; {g} = a Google, {err} = risposta definitiva, altrimenti i dati. */
+async function controlliCp(env, c, tess, d) {
+  const st = c.stato;
+  const n = /^[12]$/.test(String(d.cp)) ? +d.cp : 0;
+  if (!n) return { g: 'contrappello' };
+  if (d.priv === true) return { g: 'incognito' };
+  const lez = st.lez && st.lez[String(d.l || '')];
+  if (!lez || lez.sp) return { g: 'lezione' };
+  const cp = cpVoce(st, lez.id, n);
+  if (!cp) return { g: 'contrappello' };
+  const email = tess.email;
+  if (!(await passValido(c, lez.id + '~c' + n, email, d.pass))) return { g: 'qr' };
+  const ce = emailCanonica(st, email);
+  const mEmail = matricolaDaEmail(st, email);
+  const mia = await firmaNormale(env, st, lez.id, ce, email, mEmail);
+  if (mia && giaInLista(cp, mia.uscita)) return { g: 'gia-in-lista' };
+  if (!cpFirmabile(cp)) return { g: 'chiuso' };
+  const matricola = alias(st, d.matricola);
+  if (!/^[A-Z0-9]{3,20}$/.test(matricola)) return { g: 'matricola' };
+  if (!mEmail || mEmail !== matricola) return { g: 'matricola-email' };
+  if ((st.tolti || {})[lez.id + '|' + matricola] || (st.tolti || {})[lez.id + '|' + ce]) return { g: 'tolto' };
+  const gruppi = lez.gruppo === 'Entrambi' ? ['Pari', 'Dispari'] : [lez.gruppo];
+  let uff = null;
+  for (const g of gruppi) { const x = c.stud && c.stud[g] && c.stud[g][matricola]; if (x) { uff = x; break; } }
+  if (!uff) return { g: 'elenco' };
+  if (!nomeTorna(uff, d.nome, d.cognome)) return { g: 'nome' };
+  if (!mia) return { g: 'senza-firma' };   // il contrappello conferma una presenza: lo dice (e lo registra) Google
+  const disp = /^[A-Za-z0-9_-]{16,48}$/.test(String(d.disp || '')) ? String(d.disp) : '';
+  const cf = (((st.cpF || {})[lez.id] || {})[n]) || {};
+  const r = await env.DB.prepare('SELECT ec, mat, idem, disp FROM rifirme WHERE lez = ? AND n = ? AND (ec = ? OR mat = ? OR (disp <> \'\' AND disp = ?))').bind(lez.id, n, ce, matricola, disp || '-').all();
+  const righe = r.results || [];
+  return { lez, n, email, ce, matricola, uff, disp, cf, righe };
+}
+const GIA_CP = 'Hai già firmato questo contrappello.';
+function giaRifirmato(x, idem) {
+  const mia = x.righe.find(r => r.ec === x.ce);
+  if (mia && idem && mia.idem === idem) return { stessa: true };
+  if (mia || x.righe.some(r => r.mat === x.matricola) || (x.cf.e || {})[x.ce] || (x.cf.e || {})[x.email] || (x.cf.m || {})[x.matricola]) return { err: GIA_CP };
+  if (x.disp && (x.righe.some(r => r.disp === x.disp && r.ec !== x.ce) || ((x.cf.d || {})[x.disp] && x.cf.d[x.disp] !== x.ce))) return { g: 'stesso-telefono' };
+  return null;
+}
+async function verificaCp(env, c, tess, d) {
+  const x = await controlliCp(env, c, tess, d);
+  if (x.g) return aGoogle(x.g);
+  const gia = giaRifirmato(x, '');
+  if (gia && gia.err) return { err: gia.err };
+  if (gia) return aGoogle(gia.g || 'gia');
+  return { ok: { nome: x.uff[1], cognome: x.uff[0], matricola: x.matricola, n: x.n } };
+}
+async function inviaCp(env, c, tess, d) {
+  const x = await controlliCp(env, c, tess, d);
+  if (x.g) return aGoogle(x.g);
+  const firma = String(d.firma || '');
+  if (!/^data:image\/png;base64,[A-Za-z0-9+\/=]+$/.test(firma) || firma.length > MAX_FIRMA) return aGoogle('firma');
+  const imp = /^[a-z0-9]{6,24}$/.test(String(d.imp || '')) ? String(d.imp) : '';
+  const idem = /^[A-Za-z0-9]{10,40}$/.test(String(d.idem || '')) ? String(d.idem) : '';
+  const esito = { nome: x.uff[1], n: x.n, email: x.email, cf: 1 };
+  const gia = giaRifirmato(x, idem);
+  if (gia && gia.stessa) return { ok: esito };
+  if (gia && gia.err) return { err: gia.err };
+  if (gia) return aGoogle(gia.g);
+  const id = 'r' + crypto.randomUUID().replace(/-/g, '').slice(0, 19);
+  try {
+    await env.DB.prepare('INSERT INTO rifirme (id, lez, n, email, ec, mat, disp, imp, nome, cognome, firma, ora, t, d, idem) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .bind(id, x.lez.id, x.n, x.email, x.ce, x.matricola, x.disp, imp, x.uff[1], x.uff[0], firma, Date.now(), String(d._t || ''), String(d._d || ''), idem).run();
+  } catch (e) {
+    if (/UNIQUE/i.test(String(e && e.message))) return { err: GIA_CP };
+    throw e;
+  }
+  return { ok: esito };
+}
+
 /* ---------------- apri: il «timbro» all'apertura del link (come apriVeloce_ + infoLezione del foglio) ---------------- */
 async function codiceQr(c, id, passo) { return passo.toString(36) + '-' + (await hmac(c.segreto, 'q|' + id + '|' + passo, 12)); }
 async function qrOk(c, id, q, quando) {   // come verificaQr_: true solo se «ok»
@@ -223,7 +319,8 @@ async function apri(env, c, tess, a, arrivo, origine) {
   if (!gl) return aGoogle('glob');
   const l = /^[A-Za-z0-9_\-]{1,40}$/.test(String(a.l || '')) ? String(a.l) : '';
   if (!l) return aGoogle('link');
-  if (a.c || a.t) return aGoogle('contrappello-invito');
+  if (a.t) return aGoogle('invito');
+  if (a.c) return apriCp(env, c, tess, a, l, arrivo, origine);
   const lez = lezAperta(st, l);
   if (!lez) return aGoogle('lezione');
   const email = tess.email, q = String(a.q || '').slice(0, 40);
@@ -237,22 +334,57 @@ async function apri(env, c, tess, a, arrivo, origine) {
   if ((fm.e || {})[ce] || (fm.e || {})[email] || (mt && (fm.m || {})[mt])) return aGoogle('firmato');   // ha già firmato: la pagina col suo orario di uscita la dà Google
   const r = await env.DB.prepare('SELECT 1 AS x FROM firme WHERE lez = ? AND (ec = ? OR mat = ?) LIMIT 1').bind(lez.id, ce, mt || '-').all();
   if ((r.results || []).length) return aGoogle('firmato');
+  const info = await infoPagina(c, lez, email, ce, mt, esito, pass);
+  if (!info) return aGoogle('profilo');   // fuori dagli elenchi (o account senza matricola): saluto e omonimi li calcola Google
+  delete info._uff;
+  return { ok: { l: l, q: q, cp: '', inv: '', pass: pass, qrEsito: esito, admin: info.admin ? '1' : '', home: c.glob.home || '', pre: JSON.stringify(info), cf: origine, ms: { cf: Date.now() - arrivo } } };
+}
+/** I dati della pagina come infoLezione del foglio (null se la persona non è negli elenchi). */
+async function infoPagina(c, lez, email, ce, mt, esito, pass) {
+  const gl = c.glob;
   let uff = null;
   if (mt) for (const g of ['Pari', 'Dispari']) { const x = c.stud && c.stud[g] && c.stud[g][mt]; if (x) { uff = x; break; } }
-  if (!uff) return aGoogle('profilo');   // fuori dagli elenchi (o account senza matricola): saluto e omonimi li calcola Google
+  if (!uff) return null;
   const kt = 'TEMA_' + (await hashB64('MD5', ce, 16));
   const kn = 'NV_f_' + (await hashB64('SHA-256', ce, 16));
-  const r2 = roma(Date.now());
+  const ora = Date.now(), r2 = roma(ora);
   const adm = !!email && (gl.adm || []).indexOf(email) !== -1 || (!!gl.owner && email === gl.owner);
-  const info = {
-    nome: lez.nome, data: lez.data, aperta: true, scaduta: false, linkMin: gl.linkMin, gruppo: lez.gruppo, soloQr: !!lez.soloQr, qr: esito, pass: pass,
+  return {
+    nome: lez.nome, data: lez.data, aperta: !!(lez.flag && (!lez.fino || ora < lez.fino)), scaduta: !!(lez.flag && lez.fino && ora >= lez.fino),
+    linkMin: gl.linkMin, gruppo: lez.gruppo, soloQr: !!lez.soloQr, qr: esito, pass: pass,
     email: email, matricola: mt, admin: adm,
     contatto: gl.contatto, contatti: gl.contatti, whatsapp: gl.whatsapp,
     ai: true, oggi: r2.data === lez.data, ora: r2.ora,
     novita: { versione: gl.novita.versione, ultima: gl.novita.ultima, data: gl.novita.data, visto: (gl.nv || {})[kn] === gl.novita.ultima, conEmail: true, storia: gl.novita.storia },
-    altroAccount: '', omonimi: false, nomeMio: String(uff[1] || '').split(' ')[0] || '', tema: (gl.temi || {})[kt] || null
+    altroAccount: '', omonimi: false, nomeMio: String(uff[1] || '').split(' ')[0] || '', tema: (gl.temi || {})[kt] || null,
+    _uff: uff
   };
-  return { ok: { l: l, q: q, cp: '', inv: '', pass: pass, qrEsito: esito, admin: adm ? '1' : '', home: gl.home || '', pre: JSON.stringify(info), cf: origine, ms: { cf: Date.now() - arrivo } } };
+}
+/** Apertura del QR del contrappello (come apriVeloce_ con c=1|2 + infoLezione con cp). */
+async function apriCp(env, c, tess, a, l, arrivo, origine) {
+  const st = c.stato;
+  const n = /^[12]$/.test(String(a.c || '')) ? +a.c : 0;
+  if (!n) return aGoogle('contrappello');
+  const lez = st.lez && st.lez[l];
+  if (!lez || lez.sp) return aGoogle('lezione');
+  const cp = cpVoce(st, lez.id, n);
+  if (!cp) return aGoogle('contrappello');
+  const email = tess.email, q = String(a.q || '').slice(0, 40), chiave = lez.id + '~c' + n;
+  const ce = emailCanonica(st, email), mt = matricolaDaEmail(st, email);
+  const mia = await firmaNormale(env, st, lez.id, ce, email, mt);
+  if (!mia) return aGoogle('senza-firma');                   // il messaggio (e il registro) li dà Google
+  if (giaInLista(cp, mia.uscita)) return aGoogle('gia-in-lista');
+  if (!q || !cpAperto(cp) || !(await qrOk(c, chiave, q, arrivo))) return aGoogle('qr');
+  const cf = (((st.cpF || {})[lez.id] || {})[n]) || {};
+  const r = await env.DB.prepare('SELECT 1 AS x FROM rifirme WHERE lez = ? AND n = ? AND (ec = ? OR mat = ?) LIMIT 1').bind(lez.id, n, ce, mt || '-').all();
+  if ((r.results || []).length || (cf.e || {})[ce] || (cf.e || {})[email] || (mt && (cf.m || {})[mt])) return aGoogle('rifirmato');
+  const pass = await passCrea(c, chiave, email);
+  const info = await infoPagina(c, lez, email, ce, mt, 'ok', pass);
+  if (!info) return aGoogle('profilo');
+  const uff = info._uff;
+  delete info._uff;
+  info.cp = n; info.cpAperto = true; info.precompila = { nome: uff[1], cognome: uff[0], matricola: mt }; info.cpFatto = false;
+  return { ok: { l: l, q: q, cp: String(n), inv: '', pass: pass, qrEsito: 'ok', admin: info.admin ? '1' : '', home: c.glob.home || '', pre: JSON.stringify(info), cf: origine, ms: { cf: Date.now() - arrivo } } };
 }
 
 /* ---------------- richieste della pagina (stessa forma di doPost del foglio) ---------------- */
@@ -270,6 +402,7 @@ async function pagina(req, env) {
   const d = Object.assign({}, (Array.isArray(q.a) && q.a[0] && typeof q.a[0] === 'object') ? q.a[0] : {});
   if (q.fn === 'verificaStudente') return verifica(env, c, tess, d);
   if (q.fn === 'invia') { d._t = q.t; d._d = q.d; return invia(env, c, tess, d, arrivo); }
+  if (q.fn === 'inviaContrappello') { d._t = q.t; d._d = q.d; return inviaCp(env, c, tess, d); }
   return aGoogle('funzione');
 }
 
@@ -302,8 +435,15 @@ async function sync(req, env) {
       const adesso = Date.now();
       await env.DB.batch(firme.map(f => env.DB.prepare('UPDATE firme SET stato = 1, preso = ? WHERE id = ?').bind(adesso, f.id)));
     }
+    await env.DB.prepare('UPDATE rifirme SET stato = 0 WHERE stato = 1 AND preso < ?').bind(Date.now() - 300000).run();
+    const r3 = await env.DB.prepare('SELECT id, lez, n, email, mat, disp, imp, nome, cognome, firma, ora, t, d FROM rifirme WHERE stato = 0 ORDER BY ora LIMIT ?').bind(max).all();
+    const rifirme = r3.results || [];
+    if (rifirme.length) {
+      const adesso = Date.now();
+      await env.DB.batch(rifirme.map(f => env.DB.prepare('UPDATE rifirme SET stato = 1, preso = ? WHERE id = ?').bind(adesso, f.id)));
+    }
     const c2 = await conf(env.DB, true);
-    return { ok: true, versione: VERSIONE, firme: firme, haSegreto: !!c2.segreto, studH: (c2.stud && c2.stud._h) || '', globH: (c2.glob && c2.glob._h) || '' };
+    return { ok: true, versione: VERSIONE, firme: firme, rifirme: rifirme, haSegreto: !!c2.segreto, studH: (c2.stud && c2.stud._h) || '', globH: (c2.glob && c2.glob._h) || '' };
   }
   if (q.op === 'stato') {   // una lezione è appena cambiata (creata, aperta, chiusa, cancellata): solo lo stato, subito
     if (!q.stato || typeof q.stato !== 'object') return { err: 'stato mancante' };
@@ -319,6 +459,11 @@ async function sync(req, env) {
     ko.forEach(x => st.push(env.DB.prepare("UPDATE firme SET stato = 3, firma = '', t = '', d = '', motivo = ? WHERE id = ?").bind(String(x[1] || '').slice(0, 300), String(x[0]))));
     // dopo 2 giorni non serve più niente (servivano solo a dire «hai già firmato» prima del giro)
     st.push(env.DB.prepare('DELETE FROM firme WHERE stato >= 2 AND ora < ?').bind(Date.now() - 2 * 86400000));
+    // le stesse risposte per le rifirme del contrappello (gli id iniziano con «r»)
+    ancora.filter(id => id[0] === 'r').forEach(id => st.push(env.DB.prepare('UPDATE rifirme SET stato = 0 WHERE id = ? AND stato = 1').bind(id)));
+    ok.filter(id => id[0] === 'r').forEach(id => st.push(env.DB.prepare("UPDATE rifirme SET stato = 2, firma = '', t = '', d = '' WHERE id = ?").bind(id)));
+    ko.filter(x => String(x[0])[0] === 'r').forEach(x => st.push(env.DB.prepare("UPDATE rifirme SET stato = 3, firma = '', t = '', d = '', motivo = ? WHERE id = ?").bind(String(x[1] || '').slice(0, 300), String(x[0]))));
+    st.push(env.DB.prepare('DELETE FROM rifirme WHERE stato >= 2 AND ora < ?').bind(Date.now() - 2 * 86400000));
     if (st.length) await env.DB.batch(st);
     return { ok: true };
   }
