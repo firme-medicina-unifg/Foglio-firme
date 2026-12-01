@@ -164,7 +164,8 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
       });
   }
   /* firma su Cloudflare (se il foglio lo dice): se il server passa la mano (CF_GOOGLE) o non risponde entro 8 s, a Google come sempre */
-  var CF = "";
+  var KCF = KT.replace("sv_t_", "sv_cf_"), RE_CF = /^https:[/][/][a-z0-9.-]+[.]workers[.]dev$/i;
+  var CF = RE_CF.test(ls(KCF)) ? ls(KCF) : "";   // il server ricordato dall'ultima apertura: così anche l'apertura passa da lì
   function postCF(fn, a){
     var ctl = W.AbortController ? new AbortController() : null, tm = setTimeout(function(){ if(ctl) ctl.abort(); }, 8000);
     return fetch(CF, { method: "POST", body: JSON.stringify({ fn: fn, a: a, t: ls(KT), d: DEV }), headers: { "Content-Type": "text/plain;charset=utf-8" },
@@ -172,7 +173,7 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
       .then(function(r){ return r.json(); })
       .then(function(j){
         clearTimeout(tm);
-        if(j && j.ok !== undefined) return j.ok;
+        if(j && j.ok !== undefined){ ls(KOK, "1"); return j.ok; }
         if(j && j.err !== undefined && j.codice !== "CF_GOOGLE"){ var e = new Error(j.err); e.codice = j.codice || ""; throw e; }
         return post(fn, a);
       }, function(){ clearTimeout(tm); return post(fn, a); });
@@ -191,7 +192,7 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
       if(typeof k !== "string") return undefined;
       return function(){
         var args = [].slice.call(arguments);
-        var pr = (k === "infoLezione" && W.__svInfo && W.__svInfo(args)) || (k === "invia" && CF ? postCF(k, args) : post(k, args));
+        var pr = (k === "infoLezione" && W.__svInfo && W.__svInfo(args)) || ((k === "invia" || k === "verificaStudente") && CF ? postCF(k, args) : post(k, args));
         pr.then(function(x){ if(s) s(x); }, function(e){ if(e.codice === "TESSERA" || e.codice === "DISPOSITIVO") avvisoTessera(e.message); if(f) f(e); });
       };
     } });
@@ -234,7 +235,7 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
   }
   var APRI = new Promise(function(ok, ko){
     function prova(){
-      post("apri", A).then(ok, function(e){
+      (CF && !A.c && !A.t ? postCF("apri", A) : post("apri", A)).then(ok, function(e){
         var s = String(e.message || ""), certo = CERTO.test(s), rete = !certo && /NetworkError/.test(s);
         if(e.codice === "SPENTA" || e.codice === "CLASSICA"){ location.replace(CLASSICO); return; }   // firma classica accesa nelle impostazioni
         if(rete && !ls(KOK) && giri >= 2){ location.replace(CLASSICO); return; }   // il foglio non ha mai risposto da qui: link classico
@@ -246,14 +247,14 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
   });
   APRI.then(function(d){
     if(d.admin) ls(KA, "1"); else ls(KA, null);
-    CF = /^https:[/][/][a-z0-9.-]+[.]workers[.]dev$/i.test(d.cf || "") ? d.cf : "";
+    CF = RE_CF.test(d.cf || "") ? d.cf : ""; if(!A.c && !A.t) ls(KCF, CF || null);   // il contrappello e gli inviti non passano dal server: non cambiano niente
     var bd = document.body.dataset; bd.pass = d.pass || ""; bd.esito = d.qrEsito || ""; bd.admin = d.admin || ""; bd.home = d.home || CFG.home;
     if(d.admin){
       var ab = document.getElementById("adminBar"), hl = document.getElementById("homeLink"); if(ab) ab.hidden = false; if(hl) hl.href = bd.home;
       var ms = d.ms || {}, tot = Date.now() - tPost, g = ms.google || 0, sec = function(x){ return (Math.round(x / 100) / 10).toString().replace(".", ","); };
       var riga = document.createElement("div");
       riga.style.cssText = "position:fixed;left:8px;bottom:8px;z-index:99998;background:rgba(20,24,36,.82);color:#fff;font:600 11px/1.3 system-ui,sans-serif;padding:5px 8px;border-radius:8px;pointer-events:none";
-      riga.textContent = "⏱ pagina " + sec(tPost - tAvvio) + " s · Google " + sec(tot) + " s (lavoro " + sec(g) + ": tessera " + sec(ms.tessera || 0) + ", QR " + sec(ms.qr || 0) + ", lezione " + sec(ms.lezione || 0) + " · viaggio " + sec(Math.max(0, tot - g)) + ")" + (giri ? " · " + giri + " riprove" : "");
+      riga.textContent = ms.cf !== undefined ? "⏱ pagina " + sec(tPost - tAvvio) + " s · Cloudflare " + sec(tot) + " s (lavoro " + sec(ms.cf) + ")" + (giri ? " · " + giri + " riprove" : "") : "⏱ pagina " + sec(tPost - tAvvio) + " s · Google " + sec(tot) + " s (lavoro " + sec(g) + ": tessera " + sec(ms.tessera || 0) + ", QR " + sec(ms.qr || 0) + ", lezione " + sec(ms.lezione || 0) + " · viaggio " + sec(Math.max(0, tot - g)) + ")" + (giri ? " · " + giri + " riprove" : "");
       document.body.appendChild(riga); setTimeout(function(){ riga.remove(); }, 15000);
     }
   }, function(){});
