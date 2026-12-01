@@ -165,7 +165,7 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
   }
   /* firma su Cloudflare (se il foglio lo dice): se il server passa la mano (CF_GOOGLE) o non risponde entro 8 s, a Google come sempre */
   var KCF = KT.replace("sv_t_", "sv_cf_"), RE_CF = /^https:[/][/][a-z0-9.-]+[.]workers[.]dev$/i;
-  var CF = RE_CF.test(ls(KCF)) ? ls(KCF) : "";   // il server ricordato dall'ultima apertura: così anche l'apertura passa da lì
+  var CF = RE_CF.test(ls(KCF)) ? ls(KCF) : "", CF0 = CF, CFP = "";   // CFP: perché il server ha passato la mano a Google (per la riga dei tempi)   // il server ricordato dall'ultima apertura: così anche l'apertura passa da lì
   function postCF(fn, a){
     var ctl = W.AbortController ? new AbortController() : null, tm = setTimeout(function(){ if(ctl) ctl.abort(); }, 8000);
     return fetch(CF, { method: "POST", body: JSON.stringify({ fn: fn, a: a, t: ls(KT), d: DEV }), headers: { "Content-Type": "text/plain;charset=utf-8" },
@@ -175,8 +175,9 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
         clearTimeout(tm);
         if(j && j.ok !== undefined){ ls(KOK, "1"); return j.ok; }
         if(j && j.err !== undefined && j.codice !== "CF_GOOGLE"){ var e = new Error(j.err); e.codice = j.codice || ""; throw e; }
+        CFP = (j && j.perche) || "risposta strana";
         return post(fn, a);
-      }, function(){ clearTimeout(tm); return post(fn, a); });
+      }, function(){ clearTimeout(tm); CFP = "non raggiungibile"; return post(fn, a); });
   }
   function avvisoTessera(t){
     if(document.getElementById("svAvviso")) return;
@@ -254,7 +255,7 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
       var ms = d.ms || {}, tot = Date.now() - tPost, g = ms.google || 0, sec = function(x){ return (Math.round(x / 100) / 10).toString().replace(".", ","); };
       var riga = document.createElement("div");
       riga.style.cssText = "position:fixed;left:8px;bottom:8px;z-index:99998;background:rgba(20,24,36,.82);color:#fff;font:600 11px/1.3 system-ui,sans-serif;padding:5px 8px;border-radius:8px;pointer-events:none";
-      riga.textContent = ms.cf !== undefined ? "⏱ pagina " + sec(tPost - tAvvio) + " s · Cloudflare " + sec(tot) + " s (lavoro " + sec(ms.cf) + ")" + (giri ? " · " + giri + " riprove" : "") : "⏱ pagina " + sec(tPost - tAvvio) + " s · Google " + sec(tot) + " s (lavoro " + sec(g) + ": tessera " + sec(ms.tessera || 0) + ", QR " + sec(ms.qr || 0) + ", lezione " + sec(ms.lezione || 0) + " · viaggio " + sec(Math.max(0, tot - g)) + ")" + (giri ? " · " + giri + " riprove" : "");
+      riga.textContent = ms.cf !== undefined ? "⏱ pagina " + sec(tPost - tAvvio) + " s · Cloudflare " + sec(tot) + " s (lavoro " + sec(ms.cf) + ")" + (giri ? " · " + giri + " riprove" : "") : "⏱ pagina " + sec(tPost - tAvvio) + " s · Google " + sec(tot) + " s (lavoro " + sec(g) + ": tessera " + sec(ms.tessera || 0) + ", QR " + sec(ms.qr || 0) + ", lezione " + sec(ms.lezione || 0) + " · viaggio " + sec(Math.max(0, tot - g)) + ")" + (giri ? " · " + giri + " riprove" : "") + (CF0 ? " · Cloudflare: " + (CFP || "-") : " · Cloudflare non ancora ricordato");
       document.body.appendChild(riga); setTimeout(function(){ riga.remove(); }, 15000);
     }
   }, function(){});
