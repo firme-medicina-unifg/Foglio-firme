@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf2';
+const VERSIONE = 'cf3';
 const STATO_MAX_MS = 3 * 60000;      // se il foglio non si fa sentire da 3 minuti, si passa tutto a Google
 const PASS_VALIDO_SEC = 1200;        // come PASS_VALIDO_SEC del foglio
 const MAX_FIRMA = 49000;
@@ -304,6 +304,12 @@ async function sync(req, env) {
     }
     const c2 = await conf(env.DB, true);
     return { ok: true, versione: VERSIONE, firme: firme, haSegreto: !!c2.segreto, studH: (c2.stud && c2.stud._h) || '', globH: (c2.glob && c2.glob._h) || '' };
+  }
+  if (q.op === 'stato') {   // una lezione è appena cambiata (creata, aperta, chiusa, cancellata): solo lo stato, subito
+    if (!q.stato || typeof q.stato !== 'object') return { err: 'stato mancante' };
+    q.stato.ts = Date.now();
+    await salvaConf(env.DB, 'stato', JSON.stringify(q.stato));
+    return { ok: true };
   }
   if (q.op === 'fatto') {
     const ok = (q.ok || []).map(String), ko = (q.ko || []).filter(x => Array.isArray(x)), ancora = (q.ancora || []).map(String);
