@@ -193,7 +193,7 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
       if(typeof k !== "string") return undefined;
       return function(){
         var args = [].slice.call(arguments);
-        var pr = (k === "infoLezione" && W.__svInfo && W.__svInfo(args)) || ((k === "invia" || k === "verificaStudente") && CF ? postCF(k, args) : post(k, args));
+        var pr = (k === "infoLezione" && W.__svInfo && W.__svInfo(args)) || ((k === "invia" || k === "verificaStudente" || k === "inviaContrappello") && CF ? postCF(k, args) : post(k, args));
         pr.then(function(x){ if(s) s(x); }, function(e){ if(e.codice === "TESSERA" || e.codice === "DISPOSITIVO") avvisoTessera(e.message); if(f) f(e); });
       };
     } });
@@ -236,7 +236,7 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
   }
   var APRI = new Promise(function(ok, ko){
     function prova(){
-      (CF && !A.c && !A.t ? postCF("apri", A) : post("apri", A)).then(ok, function(e){
+      (CF && !A.t ? postCF("apri", A) : post("apri", A)).then(ok, function(e){
         var s = String(e.message || ""), certo = CERTO.test(s), rete = !certo && /NetworkError/.test(s);
         if(e.codice === "SPENTA" || e.codice === "CLASSICA"){ location.replace(CLASSICO); return; }   // firma classica accesa nelle impostazioni
         if(rete && !ls(KOK) && giri >= 2){ location.replace(CLASSICO); return; }   // il foglio non ha mai risposto da qui: link classico
@@ -248,7 +248,7 @@ var TPL="\u003c!DOCTYPE html\u003e\n\u003chtml lang=\"it\"\u003e\n\u003chead\u00
   });
   APRI.then(function(d){
     if(d.admin) ls(KA, "1"); else ls(KA, null);
-    CF = RE_CF.test(d.cf || "") ? d.cf : ""; if(!A.c && !A.t) ls(KCF, CF || null);   // il contrappello e gli inviti non passano dal server: non cambiano niente
+    CF = RE_CF.test(d.cf || "") ? d.cf : ""; if(!A.t) ls(KCF, CF || null);   // gli inviti personali non passano dal server: non cambiano niente
     var bd = document.body.dataset; bd.pass = d.pass || ""; bd.esito = d.qrEsito || ""; bd.admin = d.admin || ""; bd.home = d.home || CFG.home;
     if(d.admin){
       var ab = document.getElementById("adminBar"), hl = document.getElementById("homeLink"); if(ab) ab.hidden = false; if(hl) hl.href = bd.home;
