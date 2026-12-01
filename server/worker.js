@@ -9,12 +9,14 @@
  * (account senza matricola, matricola cambiata, gruppo sbagliato, nome che non torna, tessera da rinnovare,
  * stato vecchio…) si risponde codice CF_GOOGLE e la pagina rifà la stessa richiesta a Google come prima.
  * Le uniche risposte «definitive» date da qui sono: firma registrata, e «hai già firmato» (che Google non può ancora sapere).
+ * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf1';
+const VERSIONE = 'cf2';
 const STATO_MAX_MS = 3 * 60000;      // se il foglio non si fa sentire da 3 minuti, si passa tutto a Google
 const PASS_VALIDO_SEC = 1200;        // come PASS_VALIDO_SEC del foglio
 const MAX_FIRMA = 49000;
+const QR_PASSO_MS = 5000, QR_TOLLERANZA_MS = 4000;   // come il foglio
 const DOMINIO = /^[a-z0-9._%+\-]+@([a-z0-9\-]+\.)*unifg\.it$/i;
 
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -39,10 +41,10 @@ async function prepara(db) {
 let CONF = null, CONF_T = 0;
 async function conf(db, fresca) {
   if (!fresca && CONF && Date.now() - CONF_T < 5000) return CONF;
-  const r = await db.prepare("SELECT k, v FROM conf WHERE k IN ('chiave','segreto','stato','stud')").all();
+  const r = await db.prepare("SELECT k, v FROM conf WHERE k IN ('chiave','segreto','stato','stud','glob')").all();
   const o = {};
   (r.results || []).forEach(x => { o[x.k] = x.v; });
-  CONF = { chiave: o.chiave || '', segreto: o.segreto || '', stato: o.stato ? JSON.parse(o.stato) : null, stud: o.stud ? JSON.parse(o.stud) : null };
+  CONF = { chiave: o.chiave || '', segreto: o.segreto || '', stato: o.stato ? JSON.parse(o.stato) : null, stud: o.stud ? JSON.parse(o.stud) : null, glob: o.glob ? JSON.parse(o.glob) : null };
   CONF_T = Date.now();
   return CONF;
 }
@@ -106,28 +108,66 @@ async function passValido(c, id, email, pass) {
   return uguali(await hmac(c.segreto, 'p|' + id + '|' + emailCanonica(c.stato, email) + '|' + m[1], 16), m[2]);
 }
 
-/* ---------------- la firma ---------------- */
-async function invia(env, c, tess, d, arrivo) {
-  const st = c.stato;
-  const lez = st.lez && st.lez[String(d.l || '')];
-  if (!lez) return aGoogle('lezione');
+/* ---------------- i controlli comuni (stesso ordine di verificaStudente/invia del foglio) ---------------- */
+function lezAperta(st, l) {
+  const lez = st.lez && st.lez[String(l || '')];
+  if (!lez) return null;
   const ora = Date.now();
-  if (!lez.flag || (lez.fino && ora >= lez.fino) || lez.sp) return aGoogle('chiusa');   // il messaggio giusto lo dà Google
+  if (!lez.flag || (lez.fino && ora >= lez.fino) || lez.sp) return null;   // chiusa, scaduta, area del professore: il messaggio giusto lo dà Google
+  return lez;
+}
+async function controlli(env, c, tess, d) {
+  const st = c.stato;
+  const lez = lezAperta(st, d.l);
+  if (!lez) return { g: 'lezione' };
+  if (d.priv === true) return { g: 'incognito' };   // Google lo scrive nel registro di sicurezza
   const email = tess.email;
-  if (lez.soloQr && !(await passValido(c, lez.id, email, d.pass))) return aGoogle('qr');
-  if (d.priv === true) return aGoogle('incognito');
+  if (lez.soloQr && !(await passValido(c, lez.id, email, d.pass))) return { g: 'qr' };
   const matricola = alias(st, d.matricola);
-  if (!/^[A-Z0-9]{3,20}$/.test(matricola)) return aGoogle('matricola');
+  if (!/^[A-Z0-9]{3,20}$/.test(matricola)) return { g: 'matricola' };
   const mEmail = matricolaDaEmail(st, email);
-  if (!mEmail || mEmail !== matricola) return aGoogle('matricola-email');
+  if (!mEmail || mEmail !== matricola) return { g: 'matricola-email' };
   const ce = emailCanonica(st, email);
-  if ((st.tolti || {})[lez.id + '|' + matricola] || (st.tolti || {})[lez.id + '|' + ce]) return aGoogle('tolto');
+  if ((st.tolti || {})[lez.id + '|' + matricola] || (st.tolti || {})[lez.id + '|' + ce]) return { g: 'tolto' };
   const gruppi = lez.gruppo === 'Entrambi' ? ['Pari', 'Dispari'] : [lez.gruppo];
   let uff = null;
   for (const g of gruppi) { const x = c.stud && c.stud[g] && c.stud[g][matricola]; if (x) { uff = x; break; } }
-  if (!uff) return aGoogle('elenco');
-  if (!nomeTorna(uff, d.nome, d.cognome)) return aGoogle('nome');
+  if (!uff) return { g: 'elenco' };
+  if (!nomeTorna(uff, d.nome, d.cognome)) return { g: 'nome' };
+  const disp = /^[A-Za-z0-9_-]{16,48}$/.test(String(d.disp || '')) ? String(d.disp) : '';
+  const fm = (st.firmati || {})[lez.id] || {};
+  const r = await env.DB.prepare('SELECT ec, mat, idem, disp FROM firme WHERE lez = ? AND (ec = ? OR mat = ? OR (disp <> \'\' AND disp = ?))').bind(lez.id, ce, matricola, disp || '-').all();
+  const righe = r.results || [];
+  return { lez: lez, email: email, ce: ce, matricola: matricola, uff: uff, disp: disp, fm: fm, righe: righe };
+}
+const GIA_EMAIL = 'Con questa email hai già firmato per questa lezione.';
+function giaFirmato(x, idem) {   // null = si può firmare; {ok:true} = la stessa firma rimandata; {err}; {g}
+  const mia = x.righe.find(r => r.ec === x.ce);
+  if (mia && idem && mia.idem === idem) return { stessa: true };
+  if (mia || (x.fm.e || {})[x.ce] || (x.fm.e || {})[x.email]) return { err: GIA_EMAIL };
+  if (x.righe.some(r => r.mat === x.matricola) || (x.fm.m || {})[x.matricola]) return { err: 'La matricola ' + x.matricola + ' ha già firmato per questa lezione.' };
+  if (x.disp && (x.righe.some(r => r.disp === x.disp && r.ec !== x.ce) || ((x.fm.d || {})[x.disp] && x.fm.d[x.disp] !== x.ce))) return { g: 'stesso-telefono' };
+  return null;
+}
+
+/* ---------------- verificaStudente: «i dati tornano?» prima di firmare ---------------- */
+async function verifica(env, c, tess, d) {
+  if (d.cp) return aGoogle('contrappello');
+  const x = await controlli(env, c, tess, d);
+  if (x.g) return aGoogle(x.g);
+  const gia = giaFirmato(x, '');
+  if (gia && gia.err) return { err: gia.err };
+  if (gia) return aGoogle(gia.g || 'gia');
+  return { ok: { nome: x.uff[1], cognome: x.uff[0], matricola: x.matricola } };
+}
+
+/* ---------------- la firma ---------------- */
+async function invia(env, c, tess, d, arrivo) {
+  const x = await controlli(env, c, tess, d);
+  if (x.g) return aGoogle(x.g);
+  const { lez, email, ce, matricola, uff, disp } = x;
   let uscita = String(d.uscita || '').trim().replace('.', ':');
+  const ora = Date.now();
   if (uscita) {
     const mu = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(uscita);
     if (!mu) return aGoogle('uscita');
@@ -137,31 +177,82 @@ async function invia(env, c, tess, d, arrivo) {
   }
   const firma = String(d.firma || '');
   if (!/^data:image\/png;base64,[A-Za-z0-9+\/=]+$/.test(firma) || firma.length > MAX_FIRMA) return aGoogle('firma');
-  const disp = /^[A-Za-z0-9_-]{16,48}$/.test(String(d.disp || '')) ? String(d.disp) : '';
   const imp = /^[a-z0-9]{6,24}$/.test(String(d.imp || '')) ? String(d.imp) : '';
   const idem = /^[A-Za-z0-9]{10,40}$/.test(String(d.idem || '')) ? String(d.idem) : '';
   const esito = { nome: uff[1], email: email, mail: false, limite: true, cf: 1, t: { prima: Date.now() - arrivo, fila: 0, foglio: 0, tot: 0 } };
-
-  // già firmato? (nel foglio, secondo l'ultimo giro, oppure qui)
-  const fm = (st.firmati || {})[lez.id] || {};
-  const giaQui = await env.DB.prepare('SELECT ec, mat, idem, disp FROM firme WHERE lez = ? AND (ec = ? OR mat = ? OR (disp <> \'\' AND disp = ?))').bind(lez.id, ce, matricola, disp || '-').all();
-  const righe = giaQui.results || [];
-  const mia = righe.find(r => r.ec === ce);
-  if (mia && idem && mia.idem === idem) { esito.t.tot = Date.now() - arrivo; return { ok: esito }; }   // stessa firma rimandata
-  if (mia || (fm.e || {})[ce] || (fm.e || {})[email]) return { err: 'Con questa email hai già firmato per questa lezione.' };
-  if (righe.some(r => r.mat === matricola) || (fm.m || {})[matricola]) return { err: 'La matricola ' + matricola + ' ha già firmato per questa lezione.' };
-  if (disp && (righe.some(r => r.disp === disp && r.ec !== ce) || ((fm.d || {})[disp] && fm.d[disp] !== ce))) return aGoogle('stesso-telefono');
-
+  const gia = giaFirmato(x, idem);
+  if (gia && gia.stessa) { esito.t.tot = Date.now() - arrivo; return { ok: esito }; }   // stessa firma rimandata
+  if (gia && gia.err) return { err: gia.err };
+  if (gia) return aGoogle(gia.g);
   const id = crypto.randomUUID().replace(/-/g, '').slice(0, 20);
   try {
     await env.DB.prepare('INSERT INTO firme (id, lez, email, ec, mat, disp, imp, nome, cognome, uscita, firma, ora, t, d, idem) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .bind(id, lez.id, email, ce, matricola, disp, imp, uff[1], uff[0], uscita, firma, ora, String(d._t || ''), String(d._d || ''), idem).run();
   } catch (e) {
-    if (/UNIQUE/i.test(String(e && e.message))) return { err: 'Con questa email hai già firmato per questa lezione.' };
+    if (/UNIQUE/i.test(String(e && e.message))) return { err: GIA_EMAIL };
     throw e;
   }
   esito.t.tot = Date.now() - arrivo;
   return { ok: esito };
+}
+
+/* ---------------- apri: il «timbro» all'apertura del link (come apriVeloce_ + infoLezione del foglio) ---------------- */
+async function codiceQr(c, id, passo) { return passo.toString(36) + '-' + (await hmac(c.segreto, 'q|' + id + '|' + passo, 12)); }
+async function qrOk(c, id, q, quando) {   // come verificaQr_: true solo se «ok»
+  const m = /^([0-9a-z]{1,12})-([A-Za-z0-9_\-]{12})$/.exec(String(q || ''));
+  if (!m) return false;
+  const passo = parseInt(m[1], 36);
+  if (!ugualI(await codiceQr(c, id, passo), String(q))) return false;
+  const ora = Math.floor(quando / QR_PASSO_MS), dentro = quando % QR_PASSO_MS;
+  if (passo === ora) return true;
+  if (passo < ora && quando - (passo + 1) * QR_PASSO_MS < QR_TOLLERANZA_MS) return true;
+  if (passo === ora + 1 && dentro > QR_PASSO_MS - 1000) return true;
+  return false;
+}
+function ugualI(a, b) { return uguali(a, b); }
+async function passCrea(c, id, email) {
+  const t = Math.floor(Date.now() / 1000).toString(36);
+  return t + '-' + (await hmac(c.segreto, 'p|' + id + '|' + emailCanonica(c.stato, email) + '|' + t, 16));
+}
+async function hashB64(alg, testo, n) {
+  const d = new Uint8Array(await crypto.subtle.digest(alg, enc.encode(testo)));
+  return b64url(d).slice(0, n);   // come Utilities.base64EncodeWebSafe(...).slice(0, n)
+}
+async function apri(env, c, tess, a, arrivo, origine) {
+  const st = c.stato, gl = c.glob;
+  if (!gl) return aGoogle('glob');
+  const l = /^[A-Za-z0-9_\-]{1,40}$/.test(String(a.l || '')) ? String(a.l) : '';
+  if (!l) return aGoogle('link');
+  if (a.c || a.t) return aGoogle('contrappello-invito');
+  const lez = lezAperta(st, l);
+  if (!lez) return aGoogle('lezione');
+  const email = tess.email, q = String(a.q || '').slice(0, 40);
+  let pass = '', esito = '';
+  if (lez.soloQr) {
+    if (!q || !(await qrOk(c, lez.id, q, arrivo))) return aGoogle('qr');   // QR mancante, falso o vecchio: lo scrive Google nel registro
+    pass = await passCrea(c, lez.id, email); esito = 'ok';
+  }
+  const ce = emailCanonica(st, email), mt = matricolaDaEmail(st, email);
+  const fm = (st.firmati || {})[lez.id] || {};
+  if ((fm.e || {})[ce] || (fm.e || {})[email] || (mt && (fm.m || {})[mt])) return aGoogle('firmato');   // ha già firmato: la pagina col suo orario di uscita la dà Google
+  const r = await env.DB.prepare('SELECT 1 AS x FROM firme WHERE lez = ? AND (ec = ? OR mat = ?) LIMIT 1').bind(lez.id, ce, mt || '-').all();
+  if ((r.results || []).length) return aGoogle('firmato');
+  let uff = null;
+  if (mt) for (const g of ['Pari', 'Dispari']) { const x = c.stud && c.stud[g] && c.stud[g][mt]; if (x) { uff = x; break; } }
+  if (!uff) return aGoogle('profilo');   // fuori dagli elenchi (o account senza matricola): saluto e omonimi li calcola Google
+  const kt = 'TEMA_' + (await hashB64('MD5', ce, 16));
+  const kn = 'NV_f_' + (await hashB64('SHA-256', ce, 16));
+  const r2 = roma(Date.now());
+  const adm = !!email && (gl.adm || []).indexOf(email) !== -1 || (!!gl.owner && email === gl.owner);
+  const info = {
+    nome: lez.nome, data: lez.data, aperta: true, scaduta: false, linkMin: gl.linkMin, gruppo: lez.gruppo, soloQr: !!lez.soloQr, qr: esito, pass: pass,
+    email: email, matricola: mt, admin: adm,
+    contatto: gl.contatto, contatti: gl.contatti, whatsapp: gl.whatsapp,
+    ai: true, oggi: r2.data === lez.data, ora: r2.ora,
+    novita: { versione: gl.novita.versione, ultima: gl.novita.ultima, data: gl.novita.data, visto: (gl.nv || {})[kn] === gl.novita.ultima, conEmail: true, storia: gl.novita.storia },
+    altroAccount: '', omonimi: false, nomeMio: String(uff[1] || '').split(' ')[0] || '', tema: (gl.temi || {})[kt] || null
+  };
+  return { ok: { l: l, q: q, cp: '', inv: '', pass: pass, qrEsito: esito, admin: adm ? '1' : '', home: gl.home || '', pre: JSON.stringify(info), cf: origine, ms: { cf: Date.now() - arrivo } } };
 }
 
 /* ---------------- richieste della pagina (stessa forma di doPost del foglio) ---------------- */
@@ -169,17 +260,16 @@ async function pagina(req, env) {
   const arrivo = Date.now();
   let q = null;
   try { q = JSON.parse(await req.text()); } catch (e) {}
-  if (!q || typeof q !== 'object' || typeof q.fn !== 'string') return { err: 'Richiesta non valida.' };
+  if (!q || typeof q !== 'object' || typeof q.fn !== 'string') return aGoogle('richiesta');
   await prepara(env.DB);
   const c = await conf(env.DB);
   if (!c.segreto || !c.stato || !c.stud || Date.now() - (c.stato.ts || 0) > STATO_MAX_MS || !c.stato.attivo) return aGoogle('stato');
   const tess = await tessera(c, q.t, q.d);
   if (!tess) return aGoogle('tessera');
-  if (q.fn === 'invia') {
-    const d = Object.assign({}, (Array.isArray(q.a) && q.a[0]) || {});
-    d._t = q.t; d._d = q.d;
-    return invia(env, c, tess, d, arrivo);
-  }
+  if (q.fn === 'apri') return apri(env, c, tess, (q.a && typeof q.a === 'object' && !Array.isArray(q.a)) ? q.a : {}, arrivo, new URL(req.url).origin);
+  const d = Object.assign({}, (Array.isArray(q.a) && q.a[0] && typeof q.a[0] === 'object') ? q.a[0] : {});
+  if (q.fn === 'verificaStudente') return verifica(env, c, tess, d);
+  if (q.fn === 'invia') { d._t = q.t; d._d = q.d; return invia(env, c, tess, d, arrivo); }
   return aGoogle('funzione');
 }
 
@@ -201,6 +291,7 @@ async function sync(req, env) {
   if (q.op === 'giro') {
     if (q.segreto) await salvaConf(env.DB, 'segreto', String(q.segreto));
     if (q.stud) await salvaConf(env.DB, 'stud', JSON.stringify(q.stud));
+    if (q.glob) await salvaConf(env.DB, 'glob', JSON.stringify(q.glob));
     if (q.stato) { q.stato.ts = Date.now(); await salvaConf(env.DB, 'stato', JSON.stringify(q.stato)); }
     // firme rimaste «prese» da più di 5 minuti senza risposta: si riprendono
     await env.DB.prepare('UPDATE firme SET stato = 0 WHERE stato = 1 AND preso < ?').bind(Date.now() - 300000).run();
@@ -212,7 +303,7 @@ async function sync(req, env) {
       await env.DB.batch(firme.map(f => env.DB.prepare('UPDATE firme SET stato = 1, preso = ? WHERE id = ?').bind(adesso, f.id)));
     }
     const c2 = await conf(env.DB, true);
-    return { ok: true, versione: VERSIONE, firme: firme, haSegreto: !!c2.segreto, studH: (c2.stud && c2.stud._h) || '' };
+    return { ok: true, versione: VERSIONE, firme: firme, haSegreto: !!c2.segreto, studH: (c2.stud && c2.stud._h) || '', globH: (c2.glob && c2.glob._h) || '' };
   }
   if (q.op === 'fatto') {
     const ok = (q.ok || []).map(String), ko = (q.ko || []).filter(x => Array.isArray(x)), ancora = (q.ancora || []).map(String);
@@ -239,7 +330,7 @@ export default {
     try {
       if (url.pathname === '/sync' && req.method === 'POST') return risposta(await sync(req, env));
       if (url.pathname === '/' && req.method === 'POST') return risposta(await pagina(req, env));
-      if (url.pathname === '/salute') return risposta({ ok: true, versione: VERSIONE });
+      if (url.pathname === '/salute') { let md5 = false; try { md5 = (await hashB64('MD5', 'a', 16)) === 'DMF1ucDxtqgxw5ni'; } catch (e) {} return risposta({ ok: true, versione: VERSIONE, md5: md5 }); }
       return risposta({ err: 'Non trovato.' }, 404);
     } catch (e) {
       console.log('errore: ' + (e && e.stack || e));
