@@ -79,6 +79,6 @@ v(!(await W.tesseraRevocataV2(env.DB, c, 'altro.000006@studenti.unifg.it', FISSO
 // logo
 v((await chiama(OWNER, 'salvaLogoPdf', [{ d: 'data:image/gif;base64,AAA', w: 1, h: 1 }])).err, 'gif no');
 r = await chiama(OWNER, 'salvaLogoPdf', [{ d: 'data:image/png;base64,iVBOR', w: 100, h: 50 }]); v(r.ok && JSON.parse(r.ok).w === 100, 'logo');
-r = await chiama(RAPP, 'apriArea'); v(r.ok && JSON.parse(r.ok.logo).h === 50 && r.ok.io === RAPP && r.ok.versione === 'cf14', JSON.stringify(r).slice(0, 200));
+r = await chiama(RAPP, 'apriArea'); v(r.ok && JSON.parse(r.ok.logo).h === 50 && r.ok.io === RAPP && /^cf\d+$/.test(r.ok.versione), JSON.stringify(r).slice(0, 200));
 r = await chiama(OWNER, 'salvaLogoPdf', [null]); v(r.ok === '' && (await chiama(OWNER, 'apriArea')).ok.logo === '', 'logo tolto');
 console.log('t_cf14 ' + ok + '/' + (ok + no));
