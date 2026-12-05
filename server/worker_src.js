@@ -12,7 +12,8 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf11';
+const VERSIONE = 'cf12';
+// cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
 // cf7 (5/12): le pagine (firme, area riservata, area professore) stanno QUI, e si entra con «Accedi con Google»:
@@ -592,6 +593,358 @@ async function accedi(req, env) {
   return { ok: { t: await tesseraCrea(c, email, dev), p: await passCreaAcc(c, email), email: email } };
 }
 
+/* =====================================================================================================================
+ *  AREA RISERVATA SUL WORKER (v2, dicembre 2026) — pezzo 4 dello spostamento.
+ *  Stesse funzioni (stessi nomi, stessi argomenti, stesse risposte) di Codice.gs, ma sopra il database D1.
+ *  FINCHÉ IL FOGLIO È ACCESO è in MODALITÀ OMBRA: risponde SOLO al proprietario e lavora sulla COPIA (migraVersoCloudflare),
+ *  che allo scambio viene rimpiazzata per intero dai dati veri. Così nessuno scrive in due posti diversi.
+ *  Interruttore: conf 'v2' = '' (ombra, solo proprietario) | '1' (tutti: scambio fatto).
+ * ===================================================================================================================== */
+const LINK_DURATA_MIN = 20, RIAPERTURA_MIN = 10, RIAPERTURE_MAX = 1, LEZIONE_DURATA_GIORNI = 30, ANNULLA_CAL_MIN = 5;
+const PROF_OBBLIGATORIO_DA = Date.UTC(2026, 10, 4, 12, 0);
+const MSG_CP_PARTITO = 'Il contrappello è già partito: le firme di questa lezione non si possono più riaprire.';
+const MSG_NO_RIAPERTURA = 'Le firme di questa lezione sono già state riaperte una volta: non si possono riaprire più.';
+const MSG_TROPPO_TARDI = 'Sono passati più di ' + RIAPERTURA_MIN + ' minuti dalla chiusura del link: le firme non si possono più riaprire.';
+class Errore extends Error { constructor(m, codice) { super(m); this.codice = codice || ''; } }
+
+function gruppoV2(v) {
+  const t = String(v || '').trim();
+  if (/^(e|entramb|pari\s*e\s*disp|comune|tutti|both)/i.test(t)) return 'Entrambi';
+  return /^d/i.test(t) ? 'Dispari' : 'Pari';
+}
+function testoSicuro(v) {
+  let t = String(v == null ? '' : v).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+  if (/^[=+\-@\t\r]/.test(t)) t = "'" + t;
+  return t;
+}
+function maiuscole(s) { return String(s || '').trim().replace(/\s+/g, ' ').toLowerCase().replace(/(^|[\s'’\-])(\p{L})/gu, (m, a, b) => a + b.toUpperCase()); }
+function gruppoMatricola(m) { const c = String(m || '').slice(-1); return /\d/.test(c) ? (Number(c) % 2 ? 'Dispari' : 'Pari') : ''; }
+function nuovoIdV2() { const u = new Uint8Array(10); crypto.getRandomValues(u); return Array.from(u, b => b.toString(16).padStart(2, '0')).join(''); }
+function oraRoma(ms, conData) { const p = roma(ms); return conData ? p.data.slice(8, 10) + '/' + p.data.slice(5, 7) + ' alle ' + p.ora : p.ora; }
+
+/** La riga di «lezioni» come la dava lezioni_() del foglio. */
+function lezDaRiga(r) {
+  const ora = Date.now(), flag = !!r.aperta, fino = r.fino ? +r.fino : (r.creata ? +r.creata + LINK_DURATA_MIN * 60000 : 0);
+  return { id: String(r.id), nome: String(r.nome), data: String(r.data), creata: +r.creata || 0, aperta: flag && (!fino || ora < fino), scaduta: flag && !!fino && ora >= fino,
+           fino: fino || 0, riaperture: +r.riaperture || 0, gruppo: gruppoV2(r.gruppo), prof: String(r.prof || '').trim(), soloQr: !!r.solo_qr,
+           cal: r.cal || '', profFisso: r.prof_fisso || '' };
+}
+async function lezioniV2(db) { const r = await db.prepare('SELECT * FROM lezioni').all(); return (r.results || []).map(lezDaRiga); }
+async function trovaLezioneV2(db, id) {
+  const r = await db.prepare('SELECT * FROM lezioni WHERE id = ?').bind(String(id || '').trim().slice(0, 40)).first();
+  if (!r) throw new Errore('Questo link non è valido o la lezione è stata eliminata.');
+  return lezDaRiga(r);
+}
+async function propV2(db, k) { const r = await db.prepare('SELECT v FROM proprieta WHERE k = ?').bind(k).first(); return r ? r.v : ''; }
+async function propSalvaV2(db, k, v) {
+  if (v === null || v === undefined) await db.prepare('DELETE FROM proprieta WHERE k = ?').bind(k).run();
+  else await db.prepare('INSERT INTO proprieta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').bind(k, String(v)).run();
+}
+async function cpListaV2(db, id) { try { return JSON.parse(await propV2(db, 'CP_' + id) || '[]'); } catch (e) { return []; } }
+function limiteRiapertura(lez) { const base = lez.creata ? lez.creata + LINK_DURATA_MIN * 60000 : (lez.fino || Date.now()); return base + RIAPERTURA_MIN * 60000; }
+function puoRiaprire(lez, cp) { return lez.aperta || (lez.riaperture < RIAPERTURE_MAX && Date.now() < limiteRiapertura(lez) && !cp.length); }
+function serveProf(lez) { return !lez.soloQr && !lez.prof && lez.creata >= PROF_OBBLIGATORIO_DA; }
+async function registraV2(db, chi, evento, dettaglio) {
+  try { await db.prepare('INSERT INTO sicurezza (quando, account, evento, dettaglio) VALUES (?, ?, ?, ?)').bind(Date.now(), String(chi || ''), String(evento).slice(0, 100), String(dettaglio || '').slice(0, 900)).run(); } catch (e) {}
+}
+async function amministratoriV2(db) {
+  const r = await db.prepare('SELECT email FROM rappresentanti').all();
+  return (r.results || []).map(x => String(x.email || '').trim().toLowerCase()).filter(e => DOMINIO.test(e));
+}
+async function studentiV2(db, gruppo) {
+  const g = gruppoV2(gruppo);
+  const r = g === 'Entrambi'
+    ? await db.prepare('SELECT matricola, cognome, nome, gruppo FROM studenti ORDER BY gruppo DESC, ordine').all()
+    : await db.prepare('SELECT matricola, cognome, nome, gruppo FROM studenti WHERE gruppo = ? ORDER BY ordine').bind(g).all();
+  return (r.results || []).map(x => ({ cognome: maiuscole(x.cognome), nome: maiuscole(x.nome), matricola: String(x.matricola).toUpperCase(), gruppo: x.gruppo }));
+}
+function lezPagina(lez, cp) {
+  return { id: lez.id, cal: !!lez.cal, nome: lez.nome, data: lez.data, aperta: lez.aperta, fino: lez.fino, scaduta: lez.scaduta, riaperture: lez.riaperture,
+           puoRiaprire: puoRiaprire(lez, cp), finoRiapertura: limiteRiapertura(lez), gruppo: lez.gruppo, prof: lez.prof, profFisso: !!lez.profFisso, soloQr: lez.soloQr };
+}
+function linkFirmaV2(origine, lezId) { return origine + '/?f=' + ID_FOGLIO + '&l=' + lezId; }
+const ID_FOGLIO = 'AKfycbyMDpKsNIQHZ7FkmWdZuUFmAM0nVY86Nu1LbCH1PC0gcWp-Ks4Hh7GDWhcgrWWxZx1J-A';
+
+/** Chi sei: il lasciapassare dell'area (lo stesso che controlla passAccEmail_ del foglio). */
+async function passAccEmail(c, t) {
+  const m = /^([A-Za-z0-9_\-]{10,400})\.([A-Za-z0-9_\-]{22})$/.exec(String(t || ''));
+  if (!m) return '';
+  let corpo = '';
+  try { corpo = daB64url(m[1]); } catch (e) { return ''; }
+  if (!corpo || !uguali(await hmac(c.segreto, 'pacc|' + corpo, 22), m[2])) return '';
+  const x = corpo.split('|');
+  if (x.length !== 4 || x[0] !== 'a1' || !DOMINIO.test(x[1])) return '';
+  if (!(parseInt(x[2], 36) * 1000 > Date.now())) return '';
+  if (x[3] !== String((c.stato && c.stato.pgen) || '0')) return '';
+  return x[1];
+}
+
+/* ---------------- le funzioni dell'area riservata ---------------- */
+const AREA_V2 = {
+  async adminDati(x) {
+    const db = x.db;
+    const [tutte, contaR, attR, fbR, iscR, amm] = await Promise.all([
+      lezioniV2(db),
+      db.prepare('SELECT lez, COUNT(*) AS n FROM registro GROUP BY lez').all(),
+      db.prepare("SELECT lez, COUNT(*) AS n FROM richieste WHERE stato = 'In attesa' GROUP BY lez").all(),
+      db.prepare("SELECT COUNT(*) AS n FROM feedback WHERE stato <> 'Letto'").first(),
+      db.prepare('SELECT gruppo, COUNT(*) AS n FROM studenti GROUP BY gruppo').all(),
+      amministratoriV2(db)
+    ]);
+    const conta = {}, attesa = {}, isc = { Pari: 0, Dispari: 0 };
+    (contaR.results || []).forEach(r => { conta[r.lez] = r.n; });
+    (attR.results || []).forEach(r => { attesa[r.lez] = r.n; });
+    (iscR.results || []).forEach(r => { isc[r.gruppo] = r.n; });
+    const cpTutti = {};
+    const cpR = await db.prepare("SELECT k, v FROM proprieta WHERE k LIKE 'CP\\_%' ESCAPE '\\'").all();
+    (cpR.results || []).forEach(r => { try { cpTutti[r.k.slice(3)] = JSON.parse(r.v); } catch (e) {} });
+    const lez = tutte.map(l => Object.assign(lezPagina(l, cpTutti[l.id] || []), { firme: conta[l.id] || 0, richieste: attesa[l.id] || 0, creata: l.creata }))
+      .sort((a, b) => b.data.localeCompare(a.data) || b.creata - a.creata);
+    const prof = [];
+    tutte.forEach(l => { if (l.prof && prof.indexOf(l.prof) === -1) prof.push(l.prof); });
+    const owner = x.owner, io = x.email;
+    return {
+      url: x.origine + '/riservata/?f=' + ID_FOGLIO, firma: x.origine + '/?f=' + ID_FOGLIO, veloce: { attiva: true }, lezioni: lez, ai: {}, whatsapp: await propV2(db, 'WHATSAPP'),
+      prof: prof, proprietario: owner, io: io, sonoProprietario: io === owner, amministratori: amm, nomi: {},
+      richiesteAttesa: Object.keys(attesa).reduce((t, k) => t + attesa[k], 0), feedbackNuovi: (fbR && fbR.n) || 0,
+      iscritti: isc, emailRimaste: null, novita: null,
+      mioGruppo: await mioGruppoV2(db, x.c, io),
+      v2: true
+    };
+  },
+
+  async creaLezione(x, nome, data, gruppo, soloQr, idProposto) {
+    const db = x.db;
+    nome = String(nome || '').trim().replace(/\s+/g, ' ');
+    data = String(data || '').trim();
+    if (!nome || nome.length > 80) throw new Errore('Scrivi il nome della lezione (massimo 80 caratteri).');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(data)) throw new Errore('Scegli una data valida.');
+    gruppo = gruppoV2(gruppo);
+    let id = nuovoIdV2();
+    const prop = String(idProposto || '');
+    if (/^[a-f0-9]{20}$/.test(prop)) {
+      const gia = await db.prepare('SELECT * FROM lezioni WHERE id = ?').bind(prop).first();
+      if (gia) {
+        const g = lezDaRiga(gia);
+        if (g.nome === testoSicuro(nome) && g.data === data)
+          return { id: g.id, nome: g.nome, data: g.data, aperta: g.aperta, gruppo: g.gruppo, prof: g.prof, profSuggerito: '', soloQr: g.soloQr, firme: 0, richieste: 0, creata: Date.now(), serveProf: !g.prof };
+      } else id = prop;
+    }
+    // DA FARE (pezzo 7, calendario sul Worker): blocco «troppo presto» (5 minuti prima) e «già finita», segno `cal`
+    const cal = '';
+    const ora = Date.now(), fino = Math.ceil((ora + LINK_DURATA_MIN * 60000) / 60000) * 60000;
+    await db.prepare('INSERT INTO lezioni (id, nome, data, creata, aperta, gruppo, prof, solo_qr, fino, riaperture, cal, prof_fisso) VALUES (?, ?, ?, ?, 1, ?, \'\', 0, ?, 0, ?, NULL)')
+      .bind(id, testoSicuro(nome), data, ora, gruppo, fino, cal || null).run();
+    return { id: id, nome: nome, data: data, aperta: true, gruppo: gruppo, prof: '', profSuggerito: await profPerCorsoV2(db, nome), soloQr: false, firme: 0, richieste: 0, cal: !!cal,
+             creata: ora, serveProf: true, fino: fino, linkMin: LINK_DURATA_MIN, riaperture: 0, puoRiaprire: true, finoRiapertura: ora + (LINK_DURATA_MIN + RIAPERTURA_MIN) * 60000 };
+  },
+
+  async impostaAperta(x, id, aperta) {
+    const db = x.db;
+    const lez = await trovaLezioneV2(db, id);
+    if (aperta) {
+      if (!lez.aperta) {
+        if ((await cpListaV2(db, lez.id)).length) throw new Errore(MSG_CP_PARTITO);
+        if (lez.riaperture >= RIAPERTURE_MAX) throw new Errore(MSG_NO_RIAPERTURA);
+        if (Date.now() >= limiteRiapertura(lez)) throw new Errore(MSG_TROPPO_TARDI);
+        const fino = Math.ceil((Date.now() + RIAPERTURA_MIN * 60000) / 60000) * 60000;
+        // la condizione sulle riaperture sta nell'UPDATE: due clic insieme non riaprono due volte
+        const r = await db.prepare('UPDATE lezioni SET aperta = 1, fino = ?, riaperture = riaperture + 1 WHERE id = ? AND riaperture < ?').bind(fino, lez.id, RIAPERTURE_MAX).run();
+        if (!r.meta || !r.meta.changes) throw new Errore(MSG_NO_RIAPERTURA);
+      }
+    } else {
+      if (lez.aperta && lez.fino && Date.now() < lez.fino)
+        throw new Errore('Le firme sono bloccate aperte: si chiudono da sole alle ' + oraRoma(lez.fino) + '. Fino ad allora l\'interruttore non si può usare.');
+      await db.prepare('UPDATE lezioni SET aperta = 0 WHERE id = ?').bind(lez.id).run();
+    }
+    const l2 = await trovaLezioneV2(db, id), cp = await cpListaV2(db, l2.id);
+    return { aperta: l2.aperta, fino: l2.fino || 0, riaperture: l2.riaperture, puoRiaprire: puoRiaprire(l2, cp), finoRiapertura: limiteRiapertura(l2), ora: Date.now() };
+  },
+
+  async impostaSoloQr(x, id, v) {
+    if (v === true) throw new Errore('Le firme solo dal QR non ci sono più: si firma con il link.');
+    const lez = await trovaLezioneV2(x.db, id);
+    await x.db.prepare('UPDATE lezioni SET solo_qr = 0 WHERE id = ?').bind(lez.id).run();
+    return false;
+  },
+
+  async firmeLezione(x, id) {
+    const db = x.db;
+    const lez = await trovaLezioneV2(db, id);
+    const [fR, elenco, rR, cp] = await Promise.all([
+      db.prepare('SELECT id, ora, email, cognome, nome, matricola, firma, uscita FROM registro WHERE lez = ? ORDER BY ora').bind(lez.id).all(),
+      studentiV2(db, lez.gruppo),
+      db.prepare("SELECT id, inviata, email, cognome, nome, matricola, motivo, firma, controllo, uscita FROM richieste WHERE lez = ? AND stato = 'In attesa' ORDER BY inviata").bind(lez.id).all(),
+      cpListaV2(db, lez.id)
+    ]);
+    const gr = {};
+    if (lez.gruppo === 'Entrambi') elenco.forEach(s => { gr[s.matricola] = s.gruppo; });
+    const firme = (fR.results || []).map(r => ({ id: r.id, ora: r.ora, email: r.email, cognome: maiuscole(r.cognome), nome: maiuscole(r.nome), matricola: r.matricola, firma: r.firma,
+      uscita: r.uscita || '', gr: lez.gruppo === 'Entrambi' ? (gr[String(r.matricola).toUpperCase()] || gruppoMatricola(r.matricola)) : lez.gruppo }));
+    const firmate = {};
+    firme.forEach(f => { firmate[String(f.matricola).toUpperCase()] = true; });
+    return {
+      lezione: Object.assign(lezPagina(lez, cp), { link: (lez.prof || !serveProf(lez)) ? linkFirmaV2(x.origine, lez.id) : '' }),
+      firme: firme, iscritti: elenco.length,
+      assenti: elenco.filter(s => !firmate[s.matricola]).map(s => ({ cognome: s.cognome, nome: s.nome, matricola: s.matricola, gr: s.gruppo || lez.gruppo })),
+      richieste: (rR.results || []).map(r => ({ id: r.id, ora: r.inviata, email: r.email, cognome: maiuscole(r.cognome), nome: maiuscole(r.nome), matricola: r.matricola,
+        motivo: r.motivo, firma: r.firma, controllo: r.controllo, uscita: r.uscita }))
+    };
+  },
+
+  async eliminaFirma(x, id) {
+    await x.db.prepare('DELETE FROM registro WHERE id = ?').bind(String(id || '')).run();
+    return true;
+  },
+
+  async eliminaLezione(x, id) { return eliminaLezioneV2(x.db, id, false, x.email); },
+
+  async richiesteTutte(x) {
+    const r = await x.db.prepare("SELECT r.id, r.inviata, r.email, r.cognome, r.nome, r.matricola, r.motivo, r.firma, r.controllo, r.uscita, r.lez, l.nome AS lnome, l.data AS ldata, l.gruppo AS lgruppo FROM richieste r JOIN lezioni l ON l.id = r.lez WHERE r.stato = 'In attesa' ORDER BY r.inviata").all();
+    return (r.results || []).map(q => ({ id: q.id, ora: q.inviata, email: q.email, cognome: maiuscole(q.cognome), nome: maiuscole(q.nome), matricola: q.matricola,
+      motivo: q.motivo, firma: q.firma, controllo: q.controllo, uscita: q.uscita, lezione: { id: q.lez, nome: q.lnome, data: q.ldata, gruppo: gruppoV2(q.lgruppo) } }));
+  }
+};
+/* --- cf12: feedback, richieste, impostazioni del proprietario --- */
+function soloProprietario(x) { if (x.email !== x.owner) throw new Errore('Solo il proprietario può farlo.'); }
+Object.assign(AREA_V2, {
+  async feedbackElenco(x) {
+    const r = await x.db.prepare('SELECT id, inviato, tipo, messaggio, email, lezione, stato, voto FROM feedback ORDER BY inviato DESC LIMIT 300').all();
+    return (r.results || []).map(f => ({ id: f.id, ora: f.inviato, tipo: f.tipo, messaggio: f.messaggio, email: f.email, lezione: f.lezione, stato: f.stato || 'Nuovo',
+      voto: Math.max(0, Math.min(5, parseInt(f.voto, 10) || 0)) }));
+  },
+  async segnaFeedback(x, id, letto) {
+    const r = await x.db.prepare('UPDATE feedback SET stato = ? WHERE id = ?').bind(letto ? 'Letto' : 'Nuovo', String(id || '')).run();
+    if (!r.meta || !r.meta.changes) throw new Errore('Messaggio non trovato: aggiorna la pagina.');
+    return true;
+  },
+  async eliminaFeedback(x, id) { await x.db.prepare('DELETE FROM feedback WHERE id = ?').bind(String(id || '')).run(); return true; },
+  async notificheAdmin(x) {
+    const r = await x.db.prepare("SELECT (SELECT COUNT(*) FROM richieste WHERE stato = 'In attesa') AS req, (SELECT COUNT(*) FROM feedback WHERE stato <> 'Letto') AS fb").first();
+    return { req: r.req, fb: r.fb };
+  },
+  async approvaRichiesta(x, id) {
+    const db = x.db;
+    const rq = await db.prepare('SELECT * FROM richieste WHERE id = ?').bind(String(id || '')).first();
+    if (!rq) throw new Errore('Richiesta non trovata: aggiorna la pagina.');
+    if (rq.stato !== 'In attesa') throw new Errore('Questa richiesta è già stata gestita (' + String(rq.stato).toLowerCase() + ').');
+    const lez = await trovaLezioneV2(db, rq.lez);
+    const mat = String(rq.matricola).replace(/\s+/g, '').toUpperCase();
+    // nome e cognome come nell'elenco, se la matricola c'è (come controllaStudente_ del foglio)
+    const st = await db.prepare('SELECT cognome, nome FROM studenti WHERE matricola = ?').bind(mat).first();
+    const nome = st ? maiuscole(st.nome) : maiuscole(rq.nome), cognome = st ? maiuscole(st.cognome) : maiuscole(rq.cognome);
+    // l'indice unico (lez, matricola) impedisce il doppione anche con due clic insieme
+    const ins = await db.prepare('INSERT OR IGNORE INTO registro (id, lez, ora, email, cognome, nome, matricola, firma, uscita, dispositivo, impronta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, \'\', \'\')')
+      .bind(nuovoIdV2(), lez.id, Date.now(), rq.email, cognome, nome, mat, rq.firma || '', rq.uscita || '').run();
+    if (!ins.meta || !ins.meta.changes) {
+      await db.prepare("UPDATE richieste SET stato = 'Già firmato' WHERE id = ?").bind(rq.id).run();
+      throw new Errore('La matricola ' + mat + ' ha già firmato per questa lezione.');
+    }
+    await db.prepare("UPDATE richieste SET stato = 'Approvata' WHERE id = ?").bind(rq.id).run();
+    return { mail: true };
+  },
+  async rifiutaRichiesta(x, id) {
+    const r = await x.db.prepare('SELECT stato FROM richieste WHERE id = ?').bind(String(id || '')).first();
+    if (!r) throw new Errore('Richiesta non trovata: aggiorna la pagina.');
+    if (r.stato === 'In attesa') await x.db.prepare("UPDATE richieste SET stato = 'Rifiutata' WHERE id = ?").bind(String(id)).run();
+    return true;
+  },
+  async salvaAmministratori(x, lista) {
+    soloProprietario(x);
+    const pulita = [];
+    (Array.isArray(lista) ? lista : []).forEach(v => {
+      const e = String(v || '').trim().toLowerCase();
+      if (!e || e === x.owner || pulita.indexOf(e) !== -1) return;
+      if (!DOMINIO.test(e)) throw new Errore('"' + e + '" non è un indirizzo @unifg.it.');
+      pulita.push(e);
+    });
+    if (pulita.length > 30) throw new Errore('Massimo 30 persone con accesso.');
+    const vecchi = {};
+    ((await x.db.prepare('SELECT email, nome FROM rappresentanti').all()).results || []).forEach(r => { vecchi[r.email] = r.nome; });
+    const nomeDa = e => e.split('@')[0].split('.').filter(p => !/\d/.test(p)).map(maiuscole).join(' ');
+    await x.db.batch([x.db.prepare('DELETE FROM rappresentanti')].concat(pulita.map(e => x.db.prepare('INSERT INTO rappresentanti (email, nome) VALUES (?, ?)').bind(e, vecchi[e] || nomeDa(e)))));
+    return pulita;
+  },
+  async salvaWhatsapp(x, numero) {
+    soloProprietario(x);
+    let n = String(numero || '').replace(/[\s\-().]/g, '');
+    if (!n) { await propSalvaV2(x.db, 'WHATSAPP', null); return ''; }
+    if (n.indexOf('00') === 0) n = n.slice(2);
+    n = n.replace(/^\+/, '');
+    if (/^3\d{8,9}$/.test(n)) n = '39' + n;
+    if (!/^\d{8,15}$/.test(n)) throw new Errore('Numero non valido: scrivilo con il prefisso, per esempio +39 333 1234567.');
+    await propSalvaV2(x.db, 'WHATSAPP', n);
+    return n;
+  },
+  async registroSicurezza(x) {
+    soloProprietario(x);
+    const r = await x.db.prepare('SELECT quando, account, evento, dettaglio FROM sicurezza ORDER BY id DESC LIMIT 60').all();
+    return (r.results || []).map(s => ({ ora: s.quando, chi: s.account, evento: s.evento, dettaglio: s.dettaglio }));
+  }
+});
+async function mioGruppoV2(db, c, email) {
+  const m = matricolaDaEmail(c.stato || {}, email);
+  if (!m) return '';
+  const r = await db.prepare('SELECT gruppo FROM studenti WHERE matricola = ?').bind(m).first();
+  return r ? r.gruppo : gruppoMatricola(m);
+}
+async function profPerCorsoV2(db, nome) {
+  const k = lettere(nome);
+  const r = await db.prepare("SELECT nome, prof FROM lezioni WHERE prof <> '' ORDER BY creata DESC LIMIT 400").all();
+  const l = (r.results || []).find(x => lettere(x.nome) === k && /^[a-z.\-]+@unifg\.it$/i.test(x.prof));
+  return l ? l.prof : '';
+}
+/** forzata = true: la toglie il sistema (calendario annullato), senza il blocco «lezione del calendario». */
+async function eliminaLezioneV2(db, id, forzata, chi) {
+  const lez = await trovaLezioneV2(db, id);
+  const n = (await db.prepare('SELECT COUNT(*) AS n FROM registro WHERE lez = ?').bind(lez.id).first()).n;
+  if (!forzata && lez.cal) {
+    const appena = lez.creata && Date.now() - lez.creata < ANNULLA_CAL_MIN * 60000;
+    const ric = (await db.prepare('SELECT COUNT(*) AS n FROM richieste WHERE lez = ?').bind(lez.id).first()).n;
+    const vuota = !n && !ric && !(await cpListaV2(db, lez.id)).length;
+    if (!(appena && vuota)) {
+      await registraV2(db, chi, 'Eliminazione rifiutata', 'lezione del calendario: ' + lez.nome);
+      throw new Errore('«' + lez.nome + '» è una lezione del calendario: non si può eliminare. Si cancella da sola dopo ' + LEZIONE_DURATA_GIORNI + ' giorni (le presenze restano nell\'archivio).');
+    }
+  }
+  await db.batch([
+    db.prepare('DELETE FROM registro WHERE lez = ?').bind(lez.id),
+    db.prepare('DELETE FROM richieste WHERE lez = ?').bind(lez.id),
+    db.prepare('DELETE FROM rifirme_reg WHERE lez = ?').bind(lez.id),
+    db.prepare('DELETE FROM contrappelli WHERE lez = ?').bind(lez.id),
+    db.prepare('DELETE FROM proprieta WHERE k IN (?, ?, ?)').bind('PROFFISSO_' + lez.id, 'LEZCAL_' + lez.id, 'CP_' + lez.id),
+    db.prepare('DELETE FROM lezioni WHERE id = ?').bind(lez.id)
+  ]);
+  return { firmeEliminate: n, nome: lez.nome, data: lez.data };
+}
+
+/** POST /v2: {fn, a, p} dalle pagine dell'area riservata. */
+async function areaV2(req, env) {
+  let q = null;
+  try { q = JSON.parse(await req.text()); } catch (e) {}
+  if (!q || typeof q !== 'object' || typeof q.fn !== 'string') return { err: 'Richiesta non valida.' };
+  await prepara(env.DB); await prepara2(env.DB);
+  const c = await conf(env.DB, true);
+  if (!c.segreto || !c.stato) return { err: 'Il sito si sta aggiornando: riprova tra un minuto.' };
+  const email = await passAccEmail(c, q.p);
+  if (!email) return { err: 'Accesso scaduto: rientra con il tuo account UNIFG.', codice: 'ACCESSO_SCADUTO' };
+  const owner = String((c.glob && c.glob.owner) || '').toLowerCase();
+  const modo = await env.DB.prepare("SELECT v FROM conf WHERE k = 'v2'").first();
+  const tutti = !!(modo && modo.v === '1');
+  if (!tutti && email !== owner) return { err: 'Questa parte nuova per ora è aperta solo al proprietario.', codice: 'V2_OMBRA' };
+  const admin = email === owner || (await amministratoriV2(env.DB)).indexOf(email) !== -1;
+  if (!admin) { await registraV2(env.DB, email, 'Accesso negato', 'area riservata (Cloudflare): ' + String(q.fn).slice(0, 40)); return { err: 'Area riservata: il tuo account non ha l\'accesso.', codice: 'NON_ADMIN' }; }
+  const f = AREA_V2[q.fn];
+  if (!f) return { err: 'Funzione non ancora spostata su Cloudflare: ' + String(q.fn).slice(0, 40), codice: 'V2_MANCA' };
+  const x = { db: env.DB, c: c, email: email, owner: owner, origine: new URL(req.url).origin };
+  try {
+    return { ok: await f.apply(null, [x].concat(Array.isArray(q.a) ? q.a.slice(0, 8) : [])) };
+  } catch (e) {
+    if (e instanceof Errore) return { err: e.message, codice: e.codice };
+    throw e;
+  }
+}
+
 /* ---------------- le pagine ---------------- */
 function servi(url) {
   let k = url.pathname;
@@ -697,6 +1050,7 @@ export default {
       if (url.pathname === '/sync' && req.method === 'POST') return risposta(await sync(req, env));
       if (url.pathname === '/' && req.method === 'POST') return risposta(await pagina(req, env));
       if (url.pathname === '/accedi' && req.method === 'POST') return risposta(await accedi(req, env));
+      if (url.pathname === '/v2' && req.method === 'POST') return risposta(await areaV2(req, env));
       if (req.method === 'GET' || req.method === 'HEAD') { const r = servi(url); if (r) return r; }
       if (url.pathname === '/salute') { let md5 = false; try { md5 = (await hashB64('MD5', 'a', 16)) === 'DMF1ucDxtqgxw5ni'; } catch (e) {} return risposta({ ok: true, versione: VERSIONE, md5: md5 }); }
       return risposta({ err: 'Non trovato.' }, 404);
@@ -706,4 +1060,4 @@ export default {
     }
   }
 };
-export { accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
+export { AREA_V2, areaV2, passAccEmail, eliminaLezioneV2, lezDaRiga, accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
