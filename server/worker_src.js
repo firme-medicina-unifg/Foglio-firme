@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf14';
+const VERSIONE = 'cf15';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -751,22 +751,8 @@ const AREA_V2 = {
   async impostaAperta(x, id, aperta) {
     const db = x.db;
     const lez = await trovaLezioneV2(db, id);
-    if (aperta) {
-      await richiediOrarioV2(db, lez.nome, lez.data, lez.gruppo);   // riapertura: non prima di 5 minuti dall'inizio (calendario)
-      if (!lez.aperta) {
-        if ((await cpListaV2(db, lez.id)).length) throw new Errore(MSG_CP_PARTITO);
-        if (lez.riaperture >= RIAPERTURE_MAX) throw new Errore(MSG_NO_RIAPERTURA);
-        if (Date.now() >= limiteRiapertura(lez)) throw new Errore(MSG_TROPPO_TARDI);
-        const fino = Math.ceil((Date.now() + RIAPERTURA_MIN * 60000) / 60000) * 60000;
-        // la condizione sulle riaperture sta nell'UPDATE: due clic insieme non riaprono due volte
-        const r = await db.prepare('UPDATE lezioni SET aperta = 1, fino = ?, riaperture = riaperture + 1 WHERE id = ? AND riaperture < ?').bind(fino, lez.id, RIAPERTURE_MAX).run();
-        if (!r.meta || !r.meta.changes) throw new Errore(MSG_NO_RIAPERTURA);
-      }
-    } else {
-      if (lez.aperta && lez.fino && Date.now() < lez.fino)
-        throw new Errore('Le firme sono bloccate aperte: si chiudono da sole alle ' + oraRoma(lez.fino) + '. Fino ad allora l\'interruttore non si può usare.');
-      await db.prepare('UPDATE lezioni SET aperta = 0 WHERE id = ?').bind(lez.id).run();
-    }
+    if (aperta) await richiediOrarioV2(db, lez.nome, lez.data, lez.gruppo);   // riapertura: non prima di 5 minuti dall'inizio (calendario)
+    await apriChiudiV2(db, lez, !!aperta);
     const l2 = await trovaLezioneV2(db, id), cp = await cpListaV2(db, l2.id);
     return { aperta: l2.aperta, fino: l2.fino || 0, riaperture: l2.riaperture, puoRiaprire: puoRiaprire(l2, cp), finoRiapertura: limiteRiapertura(l2), ora: Date.now() };
   },
@@ -1243,6 +1229,382 @@ Object.assign(AREA_V2, {
   /** Apertura dell'area: come apriAdmin_ del foglio (logo e chi sei; la memoria veloce non serve più). */
   async apriArea(x) { return { versione: VERSIONE, logo: await logoV2(x.db), io: x.email, pre: null, vecchi: '' }; }
 });
+/* --- cf15: l'area del professore sul Worker (come profDati/profFirme/qrDati/contrappello/«Firma qui» del foglio) --- */
+const CP_MAX = 1, CP_BLOCCO_MIN = 1, CP_MARGINE_MIN = 0, CP_MARGINE_VECCHIO = 2, CP_DOPO_MIN = 30, FIRME_A_RATE = 40, TOLTO_SEC = 21600;
+const MSG_TOLTO = 'Il professore ti ha tolto dall\'elenco di questa lezione: per questa lezione risulti assente. Se è un errore, parlane con il professore o con i rappresentanti.';
+function chiaveCp(id, n) { return String(id) + '~c' + String(n); }
+function margineCp(c) { return (c && typeof c.m === 'number' && c.m >= 0) ? c.m : CP_MARGINE_VECCHIO; }
+function profScaduto(lez) { return /^\d{4}-\d{2}-\d{2}$/.test(String(lez.data || '')) && String(lez.data) < oggiRoma(); }
+function msgProfScaduto(lez) { return 'Il link dell\'area del professore valeva solo il giorno della lezione (' + dataIt(lez.data) + ') ed è scaduto a mezzanotte.'; }
+function puoVedereProf(x, lez) {
+  if (!x.email) return false;
+  if (x.email === x.owner) return true;   // il proprietario apre l'area professore di ogni lezione
+  if (profScaduto(lez)) return false;
+  const st = x.c.stato || {};
+  return !!lez.prof && emailProfOk(x, lez.prof) && emailCanonica(st, lez.prof) === emailCanonica(st, x.email);
+}
+async function richiediProfV2(x, id) {
+  const lez = await trovaLezioneV2(x.db, id);
+  if (!puoVedereProf(x, lez)) {
+    await registraV2(x.db, x.email, 'Accesso negato', 'area del professore di ' + lez.nome);
+    throw new Errore(profScaduto(lez) ? msgProfScaduto(lez) : 'Questa pagina è riservata al professore della lezione.', 'NON_PROF');
+  }
+  return lez;
+}
+/** Salva la lista dei contrappelli solo se nessuno l'ha cambiata nel frattempo (due clic insieme = un contrappello). */
+async function cpSalvaV2(db, id, prima, lista) {
+  const k = 'CP_' + id, v = JSON.stringify(lista);
+  const r = prima.length
+    ? await db.prepare('UPDATE proprieta SET v = ? WHERE k = ? AND v = ?').bind(v, k, JSON.stringify(prima)).run()
+    : await db.prepare('INSERT OR IGNORE INTO proprieta (k, v) VALUES (?, ?)').bind(k, v).run();
+  return !!(r.meta && r.meta.changes);
+}
+function cpApertoV2(c) { return !!c && !c.fine && Date.now() - c.inizio < CP_DURATA_MAX_MS; }
+function baseQr(x, lezId, cp) { return linkFirmaV2(x.origine, lezId) + (cp ? '&c=' + cp : '') + '&q='; }
+async function codiciV2(x, lezId, cp, da, a) {
+  const chiave = cp ? chiaveCp(lezId, cp) : lezId, ora = Date.now(), n = Math.floor(ora / QR_PASSO_MS), codici = [];
+  for (let s = n + da; s <= n + a; s++) codici.push([s, await codiceQr(x.c, chiave, s)]);
+  return { ora: ora, passoMs: QR_PASSO_MS, base: baseQr(x, lezId, cp), codici: codici, cp: cp ? +cp : 0 };
+}
+async function contaV2(db, sql, ...a) { const r = await db.prepare(sql).bind(...a).first(); return r ? +r.n : 0; }
+async function iscrittiV2(db, gruppo) {
+  const g = gruppoV2(gruppo);
+  return g === 'Entrambi' ? contaV2(db, 'SELECT COUNT(*) AS n FROM studenti') : contaV2(db, 'SELECT COUNT(*) AS n FROM studenti WHERE gruppo = ?', g);
+}
+async function mappaGruppiV2(db) { const m = {}; ((await db.prepare('SELECT matricola, gruppo FROM studenti').all()).results || []).forEach(r => { m[String(r.matricola).toUpperCase()] = r.gruppo; }); return m; }
+function indirizzoProfV2(x, lez) {
+  const p = String(lez.prof || '').trim().toLowerCase();
+  if (emailProfOk(x, p)) return p;
+  return DOMINIO.test(x.email) ? x.email : '';
+}
+/** Apre (riapertura: una volta, 10 minuti) o chiude le firme: le stesse regole dell'interruttore dell'area riservata. */
+async function apriChiudiV2(db, lez, aperta) {
+  if (aperta) {
+    if (lez.aperta) return;
+    if ((await cpListaV2(db, lez.id)).length) throw new Errore(MSG_CP_PARTITO);
+    if (lez.riaperture >= RIAPERTURE_MAX) throw new Errore(MSG_NO_RIAPERTURA);
+    if (Date.now() >= limiteRiapertura(lez)) throw new Errore(MSG_TROPPO_TARDI);
+    const fino = Math.ceil((Date.now() + RIAPERTURA_MIN * 60000) / 60000) * 60000;
+    const r = await db.prepare('UPDATE lezioni SET aperta = 1, fino = ?, riaperture = riaperture + 1 WHERE id = ? AND riaperture < ?').bind(fino, lez.id, RIAPERTURE_MAX).run();
+    if (!r.meta || !r.meta.changes) throw new Errore(MSG_NO_RIAPERTURA);
+  } else {
+    if (lez.aperta && lez.fino && Date.now() < lez.fino)
+      throw new Errore('Le firme sono bloccate aperte: si chiudono da sole alle ' + oraRoma(lez.fino) + '. Fino ad allora l\'interruttore non si può usare.');
+    await db.prepare('UPDATE lezioni SET aperta = 0 WHERE id = ?').bind(lez.id).run();
+  }
+}
+async function segnaToltoV2(db, lezId, matricola, email, c) {
+  const l = String(lezId).slice(0, 40), k = [];
+  if (matricola) k.push('tolto_' + l + '_' + String(matricola).toUpperCase().slice(0, 30));
+  if (email) k.push('tolto_' + l + '_' + emailCanonica(c.stato || {}, email).slice(0, 120));
+  for (const x of k) await memScrivi(db, x, '1', TOLTO_SEC);
+}
+/** Per la firma (pezzo 6): il professore l'ha tolto da questa lezione nelle ultime 6 ore? */
+async function toltoV2(db, c, lezId, matricola, email) {
+  const l = String(lezId).slice(0, 40);
+  if (matricola && await memLeggi(db, 'tolto_' + l + '_' + String(matricola).toUpperCase().slice(0, 30))) return true;
+  return !!(email && await memLeggi(db, 'tolto_' + l + '_' + emailCanonica(c.stato || {}, email).slice(0, 120)));
+}
+function normNomeP(s) { return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim(); }
+function trovaPersonaV2(st, righe, a, perLink) {
+  const fuori = perLink ? ' non risulta tra chi ha firmato questa lezione con il link: il contrappello conferma solo chi ha già firmato.' : ' non è in questo elenco.';
+  const m = String(a.matricola || '').replace(/\D/g, '');
+  if (m) {
+    const mm = alias(st, m);
+    const r = righe.find(y => String(y.matricola).toUpperCase() === mm || String(y.matricola) === m);
+    if (r) return r;
+    throw new Errore('La matricola ' + m + fuori);
+  }
+  const q = normNomeP(a.cognome_nome || ((a.cognome || '') + ' ' + (a.nome || '')));
+  if (q.split(' ').length < 2) throw new Errore('Servono nome e cognome (oppure la matricola).');
+  const p = q.split(' ');
+  const c = righe.filter(y => { const t = ' ' + normNomeP(y.cognome + ' ' + y.nome) + ' '; return p.every(w => t.indexOf(' ' + w + ' ') >= 0); });
+  if (c.length === 1) return c[0];
+  if (c.length > 1) throw new Errore('Ci sono ' + c.length + ' persone con questo nome (' + c.map(y => y.cognome + ' ' + y.nome + ' ' + y.matricola).join(', ') + '): serve la matricola.');
+  throw new Errore(q + fuori);
+}
+function orarioUscitaV2(v) {
+  const t = String(v || '').trim().replace('.', ':');
+  if (!t) return '';
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(t);
+  if (!m) throw new Errore('Orario di uscita non valido: usi il formato 11:30, oppure lo lasci vuoto.');
+  return ('0' + m[1]).slice(-2) + ':' + m[2];
+}
+function firmaValida(f) {
+  f = String(f || '');
+  if (!/^data:image\/png;base64,[A-Za-z0-9+\/=]+$/.test(f)) throw new Errore('Manca la firma: lo studente deve firmare nel riquadro.');
+  if (f.length > MAX_FIRMA) throw new Errore('Firma troppo grande: la cancelli e la rifaccia più piccola.');
+  return f;
+}
+async function righeLezV2(db, lezId) {
+  return ((await db.prepare('SELECT id, ora, email, cognome, nome, matricola, uscita, dispositivo FROM registro WHERE lez = ?').bind(lezId).all()).results || [])
+    .map(r => ({ id: r.id, ora: +r.ora, email: r.email, cognome: maiuscole(r.cognome), nome: maiuscole(r.nome), matricola: String(r.matricola), uscita: r.uscita || '', disp: r.dispositivo || '' }));
+}
+async function eliminaDaProfV2(x, lez, firmaId) {
+  const db = x.db;
+  const r = await db.prepare('SELECT id, email, cognome, nome, matricola FROM registro WHERE id = ? AND lez = ?').bind(String(firmaId), lez.id).first();
+  if (!r) return { ok: true, gia: true };
+  const m = String(r.matricola).toUpperCase(), ec = r.email ? emailCanonica(x.c.stato || {}, r.email) : '';
+  const cp = ((await db.prepare('SELECT id, email, matricola FROM rifirme_reg WHERE lez = ?').bind(lez.id).all()).results || [])
+    .filter(y => String(y.matricola).toUpperCase() === m || (ec && y.email && emailCanonica(x.c.stato || {}, y.email) === ec)).map(y => y.id);
+  await db.batch([db.prepare('DELETE FROM registro WHERE id = ?').bind(r.id)].concat(cp.map(id => db.prepare('DELETE FROM rifirme_reg WHERE id = ?').bind(id))));
+  await segnaToltoV2(db, lez.id, r.matricola, r.email, x.c);
+  const nome = maiuscole(r.cognome) + ' ' + maiuscole(r.nome);
+  await registraV2(db, x.email, 'Tolto dall\'elenco dal professore (assente)', lez.nome + ' · ' + nome + ' (' + r.matricola + ')');
+  return { ok: true, studente: nome, matricola: r.matricola };
+}
+async function elencoCpV2(x, lez, n, leggero) {
+  const db = x.db, c = (await cpListaV2(db, lez.id)).find(y => y.n === +n);
+  if (!c) throw new Errore('Contrappello inesistente.');
+  const oraCp = roma(c.inizio).ora, limite = minuti(oraCp) + margineCp(c);
+  const gm = lez.gruppo === 'Entrambi' ? await mappaGruppiV2(db) : null;
+  const gruppoDi = m => gm ? (gm[String(m).toUpperCase()] || gruppoMatricola(m)) : lez.gruppo;
+  const rif = ((await db.prepare('SELECT id, ora, email, cognome, nome, matricola' + (leggero ? '' : ', firma') + ' FROM rifirme_reg WHERE lez = ? AND n = ?').bind(lez.id, c.n).all()).results || [])
+    .map(r => ({ id: String(r.id), ora: +r.ora, cognome: maiuscole(r.cognome), nome: maiuscole(r.nome), matricola: String(r.matricola), firma: r.firma || '' }));
+  const ord = (a, b) => a.cognome.localeCompare(b.cognome, 'it') || a.nome.localeCompare(b.nome, 'it');
+  rif.sort(ord);
+  const giaQui = {}; rif.forEach(r => { giaQui[r.matricola.toUpperCase()] = 1; });
+  const righe = await righeLezV2(db, lez.id), uscitaDi = {};
+  righe.forEach(r => { if (r.uscita) uscitaDi[r.matricola.toUpperCase()] = r.uscita; });
+  const uscitiR = righe.filter(r => r.uscita && minuti(r.uscita) <= limite && !giaQui[r.matricola.toUpperCase()]);
+  if (!leggero && uscitiR.length) {
+    const f = {};
+    for (let i = 0; i < uscitiR.length; i += 40) {
+      const pezzo = uscitiR.slice(i, i + 40);
+      ((await db.prepare('SELECT id, firma FROM registro WHERE id IN (' + pezzo.map(() => '?').join(',') + ')').bind(...pezzo.map(r => r.id)).all()).results || []).forEach(r => { f[r.id] = r.firma; });
+    }
+    uscitiR.forEach(r => { r.firma = f[r.id] || ''; });
+  }
+  return {
+    n: c.n, inizio: c.inizio, fine: c.fine || 0, ora: oraCp, aperto: cpApertoV2(c), margine: margineCp(c), senzaFirme: !!leggero,
+    lezione: lez.nome, data: lez.data, gruppo: lez.gruppo, iscritti: await iscrittiV2(db, lez.gruppo),
+    firme: rif.map(r => ({ cognome: r.cognome, nome: r.nome, matricola: r.matricola, ora: roma(r.ora).ora, firma: r.firma, gr: gruppoDi(r.matricola),
+      uscita: uscitaDi[r.matricola.toUpperCase()] || '', aggiunto: r.id.indexOf('PROF') === 0, pc: r.id.indexOf('PC') === 0, id: r.id })),
+    usciti: uscitiR.sort((a, b) => minuti(a.uscita) - minuti(b.uscita) || a.cognome.localeCompare(b.cognome, 'it'))
+      .map(r => ({ cognome: r.cognome, nome: r.nome, matricola: r.matricola, uscita: r.uscita, firma: r.firma || '', dopo: minuti(r.uscita) > minuti(oraCp), gr: gruppoDi(r.matricola) }))
+  };
+}
+/** Funzioni dell'area professore: le può chiamare il professore della lezione (non serve essere rappresentante). */
+const PROF_V2 = {
+  async profDati(x, id) {
+    const db = x.db;
+    await limitaV2(db, 'prof', x.email, 200, 600);
+    const lez = await richiediProfV2(x, id);
+    const lista = await cpListaV2(db, lez.id), conta = {};
+    if (lista.length) ((await db.prepare('SELECT n, COUNT(*) AS k FROM rifirme_reg WHERE lez = ? GROUP BY n').bind(lez.id).all()).results || []).forEach(r => { conta[r.n] = r.k; });
+    const cps = lista.map(c => ({ n: c.n, inizio: c.inizio, fine: c.fine || 0, aperto: cpApertoV2(c), firme: conta[c.n] || 0 }));
+    const ap = cps.find(c => c.aperto), nCp = ap ? ap.n : (cps.length < CP_MAX ? cps.length + 1 : 0), np = nomeProf(x.email);
+    return {
+      id: lez.id, nome: lez.nome, data: lez.data, gruppo: lez.gruppo, aperta: lez.aperta, fino: lez.fino || 0, soloQr: lez.soloQr, oggi: lez.data === oggiRoma(),
+      puoRiaprire: puoRiaprire(lez, lista), finoRiapertura: limiteRiapertura(lez), riaperturaMin: RIAPERTURA_MIN,
+      firme: await contaV2(db, 'SELECT COUNT(*) AS n FROM registro WHERE lez = ?', lez.id), iscritti: await iscrittiV2(db, lez.gruppo),
+      prof: np, saluto: 'Gentile Prof./Prof.ssa' + (np ? ' ' + np : '') + ',', contrappelli: cps, restanti: Math.max(0, CP_MAX - cps.length),
+      ai: true, versione: VERSIONE, ora: Date.now(), cpDa: x.email === x.owner ? 0 : (lez.creata ? lez.creata + CP_DOPO_MIN * 60000 : 0), cpDopoMin: CP_DOPO_MIN,
+      invioA: indirizzoProfV2(x, lez),
+      qrPronto: await codiciV2(x, lez.id, '', -1, 40),
+      qrProntoCp: nCp ? await codiciV2(x, lez.id, String(nCp), -1, 40) : null
+    };
+  },
+  async apriProf(x, id) {
+    let lez = null;
+    try { lez = await trovaLezioneV2(x.db, id); } catch (e) {}
+    if (!lez || !puoVedereProf(x, lez)) {
+      await registraV2(x.db, x.email, 'Area professore negata', (lez ? 'area del professore di ' + lez.nome : 'area del professore inesistente') + ' (Cloudflare)' + (lez && profScaduto(lez) ? ' · scaduta' : ''));
+      throw new Errore(!lez ? 'Questa lezione non c\'è più: è stata eliminata dall\'area riservata, quindi anche la sua area del professore non esiste più.'
+        : profScaduto(lez) ? msgProfScaduto(lez) : 'Questa pagina si apre solo con l\'account istituzionale a cui è stata inviata. Sei entrato come ' + x.email + '.', 'NON_PROF');
+    }
+    let pre = '';
+    try { pre = JSON.stringify(await PROF_V2.profDati(x, lez.id)); } catch (e) {}
+    return { l: lez.id, pre: pre, logo: await logoV2(x.db), titolo: 'Area del professore · ' + lez.nome };
+  },
+  async qrDati(x, id, cp) {
+    const db = x.db;
+    await limitaV2(db, 'qr', x.email, 400, 600);
+    const lez = await richiediProfV2(x, id);
+    cp = /^[12]$/.test(String(cp || '')) ? String(cp) : '';
+    if (cp && !cpApertoV2((await cpListaV2(db, lez.id)).find(c => c.n === +cp))) throw new Errore('Questo contrappello è chiuso.');
+    const q = await codiciV2(x, lez.id, cp, -1, 26);
+    return { nome: lez.nome, data: lez.data, gruppo: lez.gruppo, aperta: lez.aperta, soloQr: lez.soloQr, cp: cp ? +cp : 0,
+      firme: cp ? await contaV2(db, 'SELECT COUNT(*) AS n FROM rifirme_reg WHERE lez = ? AND n = ?', lez.id, +cp) : await contaV2(db, 'SELECT COUNT(*) AS n FROM registro WHERE lez = ?', lez.id),
+      iscritti: await iscrittiV2(db, lez.gruppo), ora: q.ora, passoMs: q.passoMs, base: q.base, codici: q.codici };
+  },
+  async profFirme(x, id, noti, opz) {
+    const db = x.db;
+    opz = opz === true ? { rate: true } : (opz && typeof opz === 'object' ? opz : {});
+    await limitaV2(db, 'proffirme', x.email, 240, 600);
+    const lez = await richiediProfV2(x, id);
+    // NIENTE DI NUOVO? numero, ultima firma e uscite: se la pagina ha già questo, non si legge altro
+    const g = await db.prepare('SELECT COUNT(*) AS n, MAX(ora) AS u, TOTAL(LENGTH(uscita)) AS s, GROUP_CONCAT(uscita) AS w FROM registro WHERE lez = ?').bind(lez.id).first();
+    const gen = 'v2.' + g.n + '.' + (g.u || 0) + '.' + g.s + '.' + (await hashB64('SHA-256', String(g.w || ''), 6)) + '.' + (lez.aperta ? 1 : 0);
+    if (opz.gen && String(opz.gen) === gen) return { uguale: true, gen: gen };
+    const viste = {};
+    (Array.isArray(noti) ? noti : []).slice(0, 600).forEach(v => { viste[String(v)] = 1; });
+    const righe = (await righeLezV2(db, lez.id)).sort((a, b) => b.ora - a.ora);
+    let nuove = righe.filter(r => !viste[r.id]), resto = false;
+    const quante = opz.nomi ? 0 : (opz.rate ? FIRME_A_RATE : 600);
+    if (nuove.length > quante) { resto = true; nuove.slice(quante).forEach(r => { r.poi = true; }); nuove = nuove.slice(0, quante); }
+    const img = {};
+    for (let i = 0; i < nuove.length; i += 40) {
+      const p = nuove.slice(i, i + 40);
+      ((await db.prepare('SELECT id, firma FROM registro WHERE id IN (' + p.map(() => '?').join(',') + ')').bind(...p.map(r => r.id)).all()).results || []).forEach(r => { img[r.id] = r.firma; });
+    }
+    const gm = lez.gruppo === 'Entrambi' ? await mappaGruppiV2(db) : null;
+    const [pari, disp] = await Promise.all([iscrittiV2(db, 'Pari'), iscrittiV2(db, 'Dispari')]);
+    return {
+      iscritti: lez.gruppo === 'Entrambi' ? pari + disp : (lez.gruppo === 'Pari' ? pari : disp), aperta: lez.aperta, gruppo: lez.gruppo, resto: resto, gen: gen,
+      iscrittiGruppi: { Pari: pari, Dispari: disp },
+      firme: righe.map(r => ({ id: r.id, cognome: r.cognome, nome: r.nome, matricola: r.matricola, gr: gm ? (gm[r.matricola.toUpperCase()] || gruppoMatricola(r.matricola)) : lez.gruppo,
+        ora: r.ora ? roma(r.ora).ora : '', uscita: r.uscita, firma: viste[r.id] ? '' : (img[r.id] || ''), poi: r.poi ? 1 : 0, pc: r.disp === 'computer-prof' ? 1 : 0 }))
+    };
+  },
+  async profApriFirme(x, id, aperta) {
+    await limitaV2(x.db, 'profapri', x.email, 30, 600);
+    const lez = await richiediProfV2(x, id);
+    await apriChiudiV2(x.db, lez, aperta !== false);
+    await registraV2(x.db, x.email, 'Firme ' + (aperta !== false ? 'aperte' : 'chiuse') + ' dal professore', lez.nome);
+    return PROF_V2.profDati(x, id);
+  },
+  async avviaContrappello(x, id) {
+    const db = x.db;
+    await limitaV2(db, 'cpavvia', x.email, 10, 600);
+    const lez = await richiediProfV2(x, id);
+    let n = 0;
+    for (let tentativo = 0; tentativo < 3 && !n; tentativo++) {
+      const lista = await cpListaV2(db, lez.id), aperto = lista.find(cpApertoV2);
+      if (aperto) { n = aperto.n; break; }
+      if (lista.length >= CP_MAX) throw new Errore(CP_MAX === 1 ? 'Ha già fatto il contrappello di questa lezione (se ne può fare uno solo).' : 'Ha già fatto i ' + CP_MAX + ' contrappelli previsti per questa lezione.');
+      const da = x.email === x.owner ? 0 : (lez.creata ? lez.creata + CP_DOPO_MIN * 60000 : 0);
+      if (da && Date.now() < da) throw new Errore('Il contrappello si può fare dalle ' + roma(da).ora + ' (' + CP_DOPO_MIN + ' minuti dopo la creazione della lezione).');
+      const nuovo = lista.concat([{ n: lista.length + 1, inizio: Date.now(), m: CP_MARGINE_MIN }]);
+      if (await cpSalvaV2(db, lez.id, lista, nuovo)) {
+        n = lista.length + 1;
+        // da questo momento il link della lezione è chiuso: nessuno può più fare la prima firma
+        await db.prepare('UPDATE lezioni SET aperta = 0 WHERE id = ?').bind(lez.id).run();
+        await registraV2(db, x.email, 'Contrappello avviato', lez.nome + ' · contrappello ' + n + ' · firme della lezione chiuse');
+      }
+    }
+    if (!n) throw new Errore('Riprova: il contrappello è appena cambiato.');
+    let qr = null; try { qr = await PROF_V2.qrDati(x, id, n); } catch (e) {}
+    const c = (await cpListaV2(db, lez.id)).find(y => y.n === n) || {};
+    return { n: n, qr: qr, inizio: c.inizio || Date.now(), ora: Date.now(), bloccoMs: CP_BLOCCO_MIN * 60000 };
+  },
+  async chiudiContrappello(x, id, n) {
+    const db = x.db;
+    await limitaV2(db, 'cpchiudi', x.email, 20, 600);
+    const lez = await richiediProfV2(x, id);
+    for (let tentativo = 0; tentativo < 3; tentativo++) {
+      const lista = await cpListaV2(db, lez.id), c = lista.find(y => y.n === +n);
+      if (!c) throw new Errore('Contrappello inesistente.');
+      const resta = c.inizio + CP_BLOCCO_MIN * 60000 - Date.now();
+      if (!c.fine && resta > 0) throw new Errore('Il QR del contrappello resta aperto almeno ' + CP_BLOCCO_MIN + ' minuti: si può chiudere tra ' + Math.ceil(resta / 1000) + ' secondi.');
+      if (c.fine) break;
+      if (await cpSalvaV2(db, lez.id, lista, lista.map(y => y.n === +n ? Object.assign({}, y, { fine: Date.now() }) : y))) break;
+    }
+    return elencoCpV2(x, lez, n, true);
+  },
+  async elencoContrappello(x, id, n, leggero) {
+    await limitaV2(x.db, 'cpelenco', x.email, 400, 600);
+    const lez = await trovaLezioneV2(x.db, id);
+    if (!puoVedereProf(x, lez) && !x.admin) {
+      await registraV2(x.db, x.email, 'Accesso negato', 'elenco del contrappello di ' + lez.nome);
+      throw new Errore('Questo elenco è riservato al professore della lezione.');
+    }
+    return elencoCpV2(x, lez, n, !!leggero);
+  },
+  async profEliminaFirma(x, id, firmaId) {
+    await limitaV2(x.db, 'profelimina', x.email, 120, 600);
+    return eliminaDaProfV2(x, await richiediProfV2(x, id), firmaId);
+  },
+  async profEliminaCp(x, id, n, rigaId) {
+    const db = x.db;
+    await limitaV2(db, 'profelimina', x.email, 120, 600);
+    const lez = await richiediProfV2(x, id);
+    const r = await db.prepare('SELECT id, email, cognome, nome, matricola FROM rifirme_reg WHERE id = ? AND lez = ? AND n = ?').bind(String(rigaId), lez.id, +n).first();
+    if (!r) return { ok: true, gia: true };
+    const m = String(r.matricola).toUpperCase(), st = x.c.stato || {}, ec = r.email ? emailCanonica(st, r.email) : '';
+    const f = (await righeLezV2(db, lez.id)).find(y => y.matricola.toUpperCase() === m || (ec && y.email && emailCanonica(st, y.email) === ec));
+    if (f) return Object.assign(await eliminaDaProfV2(x, lez, f.id), { anche_firma: true });
+    await db.prepare('DELETE FROM rifirme_reg WHERE id = ?').bind(r.id).run();
+    await segnaToltoV2(db, lez.id, r.matricola, r.email, x.c);
+    const nome = maiuscole(r.cognome) + ' ' + maiuscole(r.nome);
+    await registraV2(db, x.email, 'Tolto dal contrappello dal professore (assente)', lez.nome + ' · contrappello ' + n + ' · ' + nome + ' (' + r.matricola + ')');
+    return { ok: true, studente: nome, matricola: r.matricola };
+  },
+  async profElencoClasse(x, id) {
+    await limitaV2(x.db, 'profclasse', x.email, 40, 600);
+    const lez = await richiediProfV2(x, id);
+    return { gruppo: lez.gruppo, s: (await studentiV2(x.db, lez.gruppo)).map(s => [s.cognome, s.nome, s.matricola, s.gruppo || '']) };
+  },
+  async profFirmaQui(x, id, d) {
+    const db = x.db;
+    d = d || {};
+    await limitaV2(db, 'firmaqui', x.email, 80, 600);
+    const lez = await richiediProfV2(x, id);
+    const firma = firmaValida(d.firma);
+    const uscita = orarioUscitaV2(d.uscita);
+    if (uscita) {
+      if (lez.data !== oggiRoma()) throw new Errore('L\'orario di uscita si indica solo il giorno della lezione.');
+      const ora = roma(Date.now()).ora;
+      if (minuti(uscita) < minuti(ora) - 1) throw new Errore('L\'orario di uscita deve essere da adesso in poi: ora sono le ' + ora + '. Non si può indicare un orario già passato.');
+    }
+    const g = lez.gruppo, elenco = await studentiV2(db, g), st = x.c.stato || {};
+    if (!elenco.length) throw new Errore('L\'elenco della classe è vuoto: avvisi i rappresentanti.');
+    const mIn = String(d.matricola || '').replace(/\s+/g, '').toUpperCase();
+    let r;
+    try { r = trovaPersonaV2(st, elenco, mIn ? { matricola: mIn } : { cognome_nome: d.nomeIntero || ((d.cognome || '') + ' ' + (d.nome || '')) }, false); }
+    catch (e) {
+      const altro = g === 'Pari' ? 'Dispari' : g === 'Dispari' ? 'Pari' : '';
+      if (mIn && altro && await db.prepare('SELECT 1 FROM studenti WHERE matricola = ? AND gruppo = ?').bind(alias(st, mIn), altro).first())
+        throw new Errore('La matricola ' + mIn + ' è del gruppo ' + altro.toLowerCase() + ': questa lezione è per il gruppo ' + g.toLowerCase() + '.');
+      throw new Errore(String(e.message).replace(' non è in questo elenco.', ' non è negli elenchi di questa classe.'));
+    }
+    const ins = await db.prepare('INSERT OR IGNORE INTO registro (id, lez, ora, email, cognome, nome, matricola, firma, uscita, dispositivo, impronta) VALUES (?, ?, ?, \'\', ?, ?, ?, ?, ?, \'computer-prof\', \'\')')
+      .bind(nuovoIdV2(), lez.id, Date.now(), r.cognome, r.nome, r.matricola, firma, uscita).run();
+    if (!ins.meta || !ins.meta.changes) throw new Errore(r.cognome + ' ' + r.nome + ' ha già firmato questa lezione.');
+    await registraV2(db, x.email, 'Firma sul computer del professore', lez.nome + ' · ' + r.cognome + ' ' + r.nome + ' (' + r.matricola + ')');
+    return { ok: true, studente: r.cognome + ' ' + r.nome, matricola: r.matricola, uscita: uscita };
+  },
+  async profFirmaCpQui(x, id, d) {
+    const db = x.db;
+    d = d || {};
+    await limitaV2(db, 'cpqui', x.email, 60, 600);
+    const lez = await richiediProfV2(x, id);
+    const lista = await cpListaV2(db, lez.id);
+    if (!lista.length) throw new Errore('Per questa lezione il contrappello non è ancora stato fatto.');
+    const c = lista.find(y => y.n === (Number(d.n) || lista[lista.length - 1].n));
+    if (!c) throw new Errore('Contrappello inesistente.');
+    const firma = firmaValida(d.firma);
+    const r = trovaPersonaV2(x.c.stato || {}, await righeLezV2(db, lez.id), d.matricola ? { matricola: d.matricola } : { cognome_nome: d.nomeIntero || ((d.cognome || '') + ' ' + (d.nome || '')) }, true);
+    const limite = minuti(roma(c.inizio).ora) + margineCp(c);
+    if (r.uscita && minuti(r.uscita) <= limite) throw new Errore(r.cognome + ' ' + r.nome + ' è già nell\'elenco del contrappello: aveva indicato l\'uscita alle ' + r.uscita + '.');
+    const ins = await db.prepare('INSERT OR IGNORE INTO rifirme_reg (id, lez, n, ora, email, cognome, nome, matricola, firma, dispositivo, impronta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, \'computer-prof\', \'\')')
+      .bind('PC' + nuovoIdV2().slice(0, 18), lez.id, c.n, Date.now(), r.email || '', r.cognome, r.nome, r.matricola, firma).run();
+    if (!ins.meta || !ins.meta.changes) throw new Errore(r.cognome + ' ' + r.nome + ' ha già rifirmato questo contrappello.');
+    await registraV2(db, x.email, 'Rifirma sul computer del professore', lez.nome + ' · contrappello ' + c.n + ' · ' + r.cognome + ' ' + r.nome + ' (' + r.matricola + ')');
+    return { ok: true, studente: r.cognome + ' ' + r.nome, n: c.n };
+  },
+  async profInviaPdf(x, d) {
+    const db = x.db;
+    d = d || {};
+    await limitaV2(db, 'profpdf', x.email, 12, 3600);
+    const lez = await richiediProfV2(x, d.id);
+    const a = indirizzoProfV2(x, lez);
+    if (!a) throw new Errore('Non trovo l\'email istituzionale a cui mandarlo: scarica il PDF con l\'altro pulsante.');
+    const b64 = String(d.b64 || '');
+    if (!b64 || b64.length > 14000000 || !/^[A-Za-z0-9+\/=]+$/.test(b64)) throw new Errore('PDF mancante o troppo grande.');
+    if (atob(b64.slice(0, 8)).slice(0, 4) !== '%PDF') throw new Errore('Si può mandare solo il PDF generato da questa pagina.');
+    const cp = /^\d+$/.test(String(d.cp || '')) ? Number(d.cp) : 0;
+    const cosa = cp ? 'Contrappello ' + cp : 'Foglio firme';
+    const titolo = cosa + ' · ' + lez.nome + ' del ' + dataIt(lez.data);
+    const nomeFile = (cosa + ' - ' + lez.nome + ' - ' + lez.data).replace(/[\\\/:*?"<>|]+/g, '-') + '.pdf';
+    const testo = 'Buongiorno,\n\nin allegato trova il PDF "' + titolo + '" (gruppo ' + nomeGruppo(lez.gruppo) + '), scaricato dalla sua Area professore.\n\nQuesta email arriva solo all\'indirizzo a cui è stata inviata l\'area della lezione.\n\nScript · foglio firme';
+    const q = await accoda({ DB: db }, { a: a, oggetto: titolo, allegati: [{ nome: nomeFile, tipo: 'application/pdf', b64: b64 }],
+      html: '<div style="font-family:-apple-system,Segoe UI,Arial,sans-serif;font-size:15px;line-height:1.55;color:#15171c">' + escH(testo).replace(/\n/g, '<br>') + '</div>' });
+    if (q.err) throw new Errore(q.err);
+    await registraV2(db, x.email, 'PDF all\'area professore', titolo + ' → ' + a);
+    return { ok: true, a: a, coda: true };
+  }
+};
 async function mioGruppoV2(db, c, email) {
   const m = matricolaDaEmail(c.stato || {}, email);
   if (!m) return '';
@@ -1294,8 +1656,14 @@ async function areaV2(req, env) {
   const tutti = !!(modo && modo.v === '1');
   if (!tutti && email !== owner) return { err: 'Questa parte nuova per ora è aperta solo al proprietario.', codice: 'V2_OMBRA' };
   const admin = email === owner || (await amministratoriV2(env.DB)).indexOf(email) !== -1;
+  const fp = Object.prototype.hasOwnProperty.call(PROF_V2, q.fn) ? PROF_V2[q.fn] : null;   // cf15: area professore (il controllo è dentro: professore della lezione)
+  if (fp) {
+    const xp = { db: env.DB, c: c, email: email, owner: owner, admin: admin, origine: new URL(req.url).origin };
+    try { return { ok: await fp.apply(null, [xp].concat(Array.isArray(q.a) ? q.a.slice(0, 8) : [])) }; }
+    catch (e) { if (e instanceof Errore) return { err: e.message, codice: e.codice }; throw e; }
+  }
   if (!admin) { await registraV2(env.DB, email, 'Accesso negato', 'area riservata (Cloudflare): ' + String(q.fn).slice(0, 40)); return { err: 'Area riservata: il tuo account non ha l\'accesso.', codice: 'NON_ADMIN' }; }
-  const f = AREA_V2[q.fn];
+  const f = Object.prototype.hasOwnProperty.call(AREA_V2, q.fn) ? AREA_V2[q.fn] : null;
   if (!f) return { err: 'Funzione non ancora spostata su Cloudflare: ' + String(q.fn).slice(0, 40), codice: 'V2_MANCA' };
   const x = { db: env.DB, c: c, email: email, owner: owner, origine: new URL(req.url).origin };
   try {
@@ -1421,4 +1789,4 @@ export default {
     }
   }
 };
-export { emailProfOk, emailDelDocente, genTessereV2, tesseraRevocataV2, stessaLezione, romaMs, luned, upMappa, lezioneDaCalendarioV2, AREA_V2, areaV2, passAccEmail, eliminaLezioneV2, lezDaRiga, accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
+export { PROF_V2, toltoV2, trovaPersonaV2, emailProfOk, emailDelDocente, genTessereV2, tesseraRevocataV2, stessaLezione, romaMs, luned, upMappa, lezioneDaCalendarioV2, AREA_V2, areaV2, passAccEmail, eliminaLezioneV2, lezDaRiga, accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
