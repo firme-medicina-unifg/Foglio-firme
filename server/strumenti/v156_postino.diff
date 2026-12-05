@@ -1,0 +1,24 @@
+--- lav/v155.gs	2026-12-06 00:07:39.514950801 +0100
++++ v156/Codice.gs	2026-12-06 00:15:31.336118807 +0100
+@@ -6673,11 +6673,19 @@
+       const m = lista[i];
+       const a = String(m.a || '').split(',').map(x => x.trim()).filter(Boolean);
+       if (!a.length || !a.every(x => POSTA_DOMINIO_.test(x))) { ko.push([m.id, 'destinatario non @unifg.it']); continue; }
+-      if (emailRimaste_() < a.length) break;   // finite le email di oggi: restano in coda per domani, senza contare come errore
++      // 6/12 (cf14): «rispondi a», copia nascosta e nome del mittente (il PDF al professore parte a nome del rappresentante)
++      const ccn = String(m.ccn || '').split(',').map(x => x.trim()).filter(Boolean), risp = String(m.rispondi || '').trim();
++      if (!ccn.every(x => POSTA_DOMINIO_.test(x)) || (risp && !POSTA_DOMINIO_.test(risp))) { ko.push([m.id, 'rispondi/copia non @unifg.it']); continue; }
++      if (emailRimaste_() < a.length + ccn.length) break;   // finite le email di oggi: restano in coda per domani, senza contare come errore
+       try {
+         const opz = { to: a.join(','), subject: String(m.oggetto || ''), htmlBody: String(m.html || '') };
+         if (m.allegati) opz.attachments = JSON.parse(m.allegati).map(x => Utilities.newBlob(Utilities.base64Decode(x.b64), x.tipo, x.nome));
+-        mailJarvis_(opz);
++        if (ccn.length) opz.bcc = ccn.join(',');
++        if (risp || m.nome) {   // come inviaPdfProfessore: risponde il rappresentante, non l'indirizzo automatico
++          if (risp) opz.replyTo = risp;
++          opz.name = String(m.nome || 'Script').slice(0, 80);
++          MailApp.sendEmail(opz);
++        } else mailJarvis_(opz);
+         ok.push(m.id);
+       } catch (e) { ko.push([m.id, String(e && e.message || e).slice(0, 200)]); }
+     }
