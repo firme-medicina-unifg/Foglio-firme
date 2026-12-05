@@ -12,7 +12,9 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf10';
+const VERSIONE = 'cf11';
+// cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
+// le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
 // cf7 (5/12): le pagine (firme, area riservata, area professore) stanno QUI, e si entra con «Accedi con Google»:
 // Google firma un biglietto con l'email, qui si controlla la firma di Google e si dà la tessera / il lasciapassare.
 const GCID = '__GCID__';             // ID client OAuth (pubblico, non è un segreto)
@@ -88,6 +90,50 @@ async function migraConta(env) {
   const t = Object.keys(MIGRA);
   const r = await env.DB.prepare('SELECT ' + t.map(x => '(SELECT COUNT(*) FROM ' + x + ') AS ' + x).join(', ')).first();
   return { ok: true, conta: r };
+}
+/* ===== Postino (cf11): coda delle email su D1, le spedisce il foglio Google al suo giro ===== */
+const POSTA_TENTATIVI = 5;
+const POSTA_MAX_BYTE = 20 * 1024 * 1024;   // limite di MailApp per messaggio (allegati compresi)
+function soloUnifg(lista) {
+  const a = (Array.isArray(lista) ? lista : String(lista || '').split(/[,;\s]+/)).map(x => String(x).trim().toLowerCase()).filter(Boolean);
+  if (!a.length || a.length > 20) return null;
+  for (const x of a) if (!DOMINIO.test(x)) return null;
+  return Array.from(new Set(a)).join(',');
+}
+/** Mette in coda un'email. m = {a, oggetto, html, allegati:[{nome,tipo,b64}]}. Solo destinatari @unifg.it. */
+async function accoda(env, m) {
+  await prepara2(env.DB);
+  const a = soloUnifg(m && m.a);
+  if (!a) return { err: 'Destinatario non valido: si scrive solo a indirizzi @unifg.it.' };
+  const oggetto = String(m.oggetto || '').replace(/[\r\n]+/g, ' ').slice(0, 250);
+  const html = String(m.html || '');
+  if (!oggetto || !html) return { err: 'Email vuota.' };
+  let all = null;
+  if (Array.isArray(m.allegati) && m.allegati.length) {
+    const l = m.allegati.slice(0, 5).map(x => ({ nome: String(x.nome || 'allegato').replace(/[\\/:*?"<>|\r\n]+/g, '_').slice(0, 120), tipo: String(x.tipo || 'application/octet-stream').slice(0, 100), b64: String(x.b64 || '') }));
+    for (const x of l) if (!/^[A-Za-z0-9+/=]*$/.test(x.b64)) return { err: 'Allegato non valido.' };
+    all = JSON.stringify(l);
+  }
+  if (html.length + (all ? all.length * 0.75 : 0) > POSTA_MAX_BYTE) return { err: 'Email troppo grande.' };
+  const id = 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  await env.DB.prepare('INSERT INTO posta (id, creata, a, oggetto, html, allegati) VALUES (?, ?, ?, ?, ?, ?)').bind(id, Date.now(), a, oggetto, html, all).run();
+  return { ok: true, id: id };
+}
+async function postaDaMandare(env, max) {
+  await prepara2(env.DB);
+  // in coda, al massimo POSTA_TENTATIVI; dopo un errore si riprova al giro dopo (il foglio gira ogni minuto)
+  const r = await env.DB.prepare('SELECT id, a, oggetto, html, allegati, tentativi FROM posta WHERE stato = 0 ORDER BY creata LIMIT ?').bind(Math.max(1, Math.min(20, +max || 10))).all();
+  return { ok: true, posta: r.results || [] };
+}
+async function postaFatto(env, q) {
+  await prepara2(env.DB);
+  const st = [];
+  (q.ok || []).map(String).forEach(id => st.push(env.DB.prepare('UPDATE posta SET stato = 1, html = \'\', allegati = NULL, errore = NULL WHERE id = ?').bind(id)));
+  (q.ko || []).filter(x => Array.isArray(x)).forEach(x => st.push(env.DB.prepare('UPDATE posta SET tentativi = tentativi + 1, errore = ?, stato = CASE WHEN tentativi + 1 >= ? THEN 2 ELSE 0 END WHERE id = ?').bind(String(x[1] || '').slice(0, 300), POSTA_TENTATIVI, String(x[0]))));
+  // le spedite si cancellano dopo 7 giorni, le non spedite dopo 30
+  st.push(env.DB.prepare('DELETE FROM posta WHERE (stato = 1 AND creata < ?) OR (stato = 2 AND creata < ?)').bind(Date.now() - 7 * 86400000, Date.now() - 30 * 86400000));
+  await env.DB.batch(st);
+  return { ok: true };
 }
 /* configurazione in memoria per qualche secondo (ogni lettura costa righe del piano gratuito) */
 let CONF = null, CONF_T = 0;
@@ -631,6 +677,9 @@ async function sync(req, env) {
     if (q.lez && q.mat) await env.DB.prepare("UPDATE rifirme SET stato = 3, firma = '', motivo = 'tolto dal professore' WHERE lez = ? AND mat = ? AND stato IN (0, 1)").bind(String(q.lez), String(q.mat)).run();
     return { ok: true };
   }
+  if (q.op === 'posta') return await postaDaMandare(env, q.max);
+  if (q.op === 'postaFatto') return await postaFatto(env, q);
+  if (q.op === 'accoda') return await accoda(env, q.m);   // il foglio può mettere in coda (prove, e finché ha ancora pezzi suoi)
   if (q.op === 'migra') return await migra(env, q);
   if (q.op === 'migraConta') return await migraConta(env);
   if (q.op === 'esiti') {   // per l'area riservata: firme rifiutate al giro
@@ -657,4 +706,4 @@ export default {
     }
   }
 };
-export { migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
+export { accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };

@@ -12,7 +12,7 @@ const P={
  '/professore/': ctx.A.replace('/*CONFIG*/','var CFG='+js(Object.assign({},cfg,{area:'p'}))+';').replace('/*PAGINA*/','var TPL='+js(ctx.PR)+';'),
   '/privacy/': fs.readFileSync(__dirname+'/privacy.html','utf8'),
 };
-let w=fs.readFileSync(__dirname+'/worker.js','utf8');
+let w=fs.readFileSync(__dirname+'/worker_src.js','utf8');
 if(w.split("'__GCID__'").length!==2||w.split('__PAGINE__').length!==2) throw new Error('segnaposto');
 w=w.replace("'__GCID__'",JSON.stringify(gcid)).replace('__PAGINE__',JSON.stringify(P));
 fs.writeFileSync(out,w);
