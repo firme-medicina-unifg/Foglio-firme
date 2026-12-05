@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf12';
+const VERSIONE = 'cf13';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -730,8 +730,11 @@ const AREA_V2 = {
           return { id: g.id, nome: g.nome, data: g.data, aperta: g.aperta, gruppo: g.gruppo, prof: g.prof, profSuggerito: '', soloQr: g.soloQr, firme: 0, richieste: 0, creata: Date.now(), serveProf: !g.prof };
       } else id = prop;
     }
-    // DA FARE (pezzo 7, calendario sul Worker): blocco «troppo presto» (5 minuti prima) e «già finita», segno `cal`
-    const cal = '';
+    // le lezioni del calendario: non prima di 5 minuti dall'inizio; solo quella in corso o la prossima, mai una già finita
+    const trovata = await richiediOrarioV2(db, nome, data, gruppo), cal = trovata.uguale;
+    if (cal && trovata.fine && trovata.fine <= Date.now())
+      throw new Errore('«' + cal + '» è già finita (' + (oggiRoma() === data ? 'alle ' : 'il ' + data.slice(8, 10) + '/' + data.slice(5, 7) + ' alle ') + roma(trovata.fine).ora +
+        ', calendario): del calendario si può creare solo la lezione in corso o la prossima.');
     const ora = Date.now(), fino = Math.ceil((ora + LINK_DURATA_MIN * 60000) / 60000) * 60000;
     await db.prepare('INSERT INTO lezioni (id, nome, data, creata, aperta, gruppo, prof, solo_qr, fino, riaperture, cal, prof_fisso) VALUES (?, ?, ?, ?, 1, ?, \'\', 0, ?, 0, ?, NULL)')
       .bind(id, testoSicuro(nome), data, ora, gruppo, fino, cal || null).run();
@@ -743,6 +746,7 @@ const AREA_V2 = {
     const db = x.db;
     const lez = await trovaLezioneV2(db, id);
     if (aperta) {
+      await richiediOrarioV2(db, lez.nome, lez.data, lez.gruppo);   // riapertura: non prima di 5 minuti dall'inizio (calendario)
       if (!lez.aperta) {
         if ((await cpListaV2(db, lez.id)).length) throw new Errore(MSG_CP_PARTITO);
         if (lez.riaperture >= RIAPERTURE_MAX) throw new Errore(MSG_NO_RIAPERTURA);
@@ -880,6 +884,200 @@ Object.assign(AREA_V2, {
     soloProprietario(x);
     const r = await x.db.prepare('SELECT quando, account, evento, dettaglio FROM sicurezza ORDER BY id DESC LIMIT 60').all();
     return (r.results || []).map(s => ({ ora: s.quando, chi: s.account, evento: s.evento, dettaglio: s.dettaglio }));
+  }
+});
+/* --- cf13: il calendario (University Planner di Cineca) sul Worker: come upImpegni_/calendarioSettimana/suggerimentiLezione del foglio --- */
+const UP_LINK_PREDEFINITO = 'https://unifg.prod.up.cineca.it/calendarioPubblico/linkCalendarioId=604a5c6d6a2747001c95a803';
+const APRI_PRIMA_MIN = 5, UP_CACHE_SEC = 7200;
+const PAROLE_GENERICHE = { lezione: 1, lezioni: 1, laboratorio: 1, esercitazione: 1, esercitazioni: 1, seminario: 1, attivita: 1, didattica: 1, integrativa: 1, modulo: 1, corso: 1 };
+function stessaLezione(a, b) {
+  const x = lettere(a), y = lettere(b);
+  if (x.length >= 4 && y.length >= 4 && (x.indexOf(y) !== -1 || y.indexOf(x) !== -1)) return true;
+  const w = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().split(/[^a-z]+/).filter(p => p.length >= 6 && !PAROLE_GENERICHE[p]);
+  const pb = {}; w(b).forEach(p => { pb[p] = 1; });
+  return w(a).some(p => pb[p]);
+}
+/** ms UTC dell'ora hh:mm di Roma in quel giorno ('yyyy-MM-dd'), ora legale compresa. */
+function romaMs(data, hh, mm) {
+  const p = data.split('-').map(Number), voluto = Date.UTC(p[0], p[1] - 1, p[2], hh || 0, mm || 0);
+  let t = voluto;
+  for (let i = 0; i < 3; i++) {
+    const r = roma(t), q = r.data.split('-').map(Number), o = r.ora.split(':').map(Number);
+    const d = Date.UTC(q[0], q[1] - 1, q[2], o[0], o[1]) - voluto;
+    if (!d) break;
+    t -= d;
+  }
+  return t;
+}
+function piuGiorni(data, n) { const p = data.split('-').map(Number), d = new Date(Date.UTC(p[0], p[1] - 1, p[2] + n)); return d.toISOString().slice(0, 10); }
+function luned(data) { const p = data.split('-').map(Number), g = new Date(Date.UTC(p[0], p[1] - 1, p[2])).getUTCDay(); return piuGiorni(data, -((g + 6) % 7)); }
+function giorniTra(a, b) { return Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 864e5); }
+function frase(t) {
+  t = String(t || '').replace(/\s+/g, ' ').trim();
+  if (!t || t !== t.toUpperCase()) return t;
+  return t.toLowerCase().replace(/(^|[-–:(]\s*)(\S)/g, (m, a, b) => a + b.toUpperCase());
+}
+function nomeProprio(t) { return String(t || '').toLowerCase().replace(/(^|[\s'’\-])(\S)/g, (m, a, b) => a + b.toUpperCase()); }
+function upInfo(link) {
+  const m = /^https:\/\/([a-z0-9\-]+)\.prod\.up\.cineca\.it\/.*linkCalendarioId=([0-9a-f]{24})/i.exec(String(link || ''));
+  if (!m) throw new Errore('Il link non sembra un calendario di University Planner (deve contenere "prod.up.cineca.it" e "linkCalendarioId=").');
+  const host = m[1].toLowerCase() + '.prod.up.cineca.it';
+  return { ateneo: m[1].toLowerCase(), host: host, api: 'https://' + host + '/api', id: m[2].toLowerCase(), link: link };
+}
+async function upLink(db) { return (await propV2(db, 'UP_LINK')) || UP_LINK_PREDEFINITO; }
+async function upCliente(db, info, log) {
+  const k = 'UP_CLIENTE_' + info.ateneo, s = await propV2(db, k);
+  if (s) return s;
+  let c = '';
+  try {
+    const res = await fetch(info.api + '/Clienti/cercaPerDominio?dominio=' + encodeURIComponent(info.host), { headers: { Accept: 'application/json' } });
+    if (log) log.push('GET /Clienti/cercaPerDominio → ' + res.status);
+    const j = await res.json(); c = String(j.id || j._id || j.clienteId || '');
+  } catch (e) {}
+  if (!/^[0-9a-f]{24}$/i.test(c)) return '';
+  await propSalvaV2(db, k, c);
+  return c;
+}
+function upMappa(lista) {
+  return lista.filter(x => x && x.dataInizio && !x.indisponibilita).map(x => {
+    const det = ((x.evento || {}).dettagliDidattici || [])[0] || {};
+    const aule = [].concat(x.aule || [], (x.risorse || []).map(r => r && r.aula).filter(Boolean));
+    const visti = {};
+    const part = [].concat.apply([], (x.fattoreDiPartizione || []).map(f => (f.partizioni || []).map(p => String(p.codice || '') + ' ' + String(p.descrizione || ''))));
+    const perDisp = part.some(p => /disp/i.test(p)), perPari = part.some(p => /\\pari|(^|[^s])pari/i.test(p) && !/disp/i.test(p));
+    return {
+      i: x.dataInizio, f: x.dataFine,
+      n: frase(x.nome || det.nome || det.descrizione || 'Lezione'),
+      ne: frase(x.nome_EN || ''),
+      a: aule.map(y => String(y.descrizione || y.codice || '').trim()).filter(y => y && !visti[y] && (visti[y] = 1)).join(', '),
+      d: (x.docenti || []).map(y => nomeProprio([y.nome, y.cognome].filter(Boolean).join(' '))).filter(Boolean).join(', '),
+      g: perPari && perDisp ? 'Entrambi' : perDisp ? 'Dispari' : perPari ? 'Pari' : '',
+      t: (x.tipoAttivita || {}).codice && (x.tipoAttivita || {}).codice !== 'LEZ' ? String((x.tipoAttivita || {}).descrizione || '') : '',
+      x: x.annullato === true || x.attivo === false || /^(A|X)$|annull|cancel/i.test(String(x.stato || ''))
+    };
+  }).sort((p, q) => String(p.i).localeCompare(String(q.i)) || p.g.localeCompare(q.g));
+}
+const UP_ERR = 'Non riesco a leggere il calendario di University Planner in questo momento.';
+/** Lezioni tra due istanti (ms), lette dal calendario ufficiale. */
+async function upImpegni(db, da, a, log) {
+  const info = upInfo(await upLink(db));
+  let cliente = await upCliente(db, info, log);
+  if (!cliente) throw new Errore(UP_ERR);
+  const leggi = async () => {
+    try {
+      const res = await fetch(info.api + '/Impegni/getImpegniCalendarioPubblico', { method: 'POST', headers: { 'Content-Type': 'application/json;charset=UTF-8', Accept: 'application/json' },
+        body: JSON.stringify({ mostraImpegniAnnullati: true, mostraIndisponibilitaTotali: false, linkCalendarioId: info.id, clienteId: cliente, pianificazioneTemplate: false,
+          dataInizio: new Date(da).toISOString(), dataFine: new Date(a).toISOString() }) });
+      if (log) log.push('POST /Impegni/getImpegniCalendarioPubblico → ' + res.status);
+      if (res.status !== 200) return null;
+      const j = await res.json();
+      return Array.isArray(j) ? j : null;
+    } catch (e) { return null; }
+  };
+  let lista = await leggi();
+  if (!lista) {   // il codice ateneo salvato potrebbe essere cambiato: lo richiede una volta
+    await propSalvaV2(db, 'UP_CLIENTE_' + info.ateneo, null);
+    cliente = await upCliente(db, info, log);
+    if (cliente) lista = await leggi();
+  }
+  if (!lista) throw new Errore(UP_ERR);
+  return upMappa(lista);
+}
+async function memLeggi(db, k) { const r = await db.prepare('SELECT v FROM memoria WHERE k = ? AND scade > ?').bind(k, Date.now()).first(); return r ? r.v : null; }
+async function memScrivi(db, k, v, sec) {
+  await db.prepare('INSERT INTO memoria (k, v, scade) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, scade = excluded.scade').bind(k, v, Date.now() + sec * 1000).run();
+}
+async function memTogli(db, chiavi) { if (chiavi.length) await db.batch(chiavi.map(k => db.prepare('DELETE FROM memoria WHERE k = ?').bind(k))); }
+function oggiRoma() { return roma(Date.now()).data; }
+/** Settimana di lezioni (0 = questa, 1 = la prossima, -1 = la scorsa). Copia di 2 ore in «memoria» (fresca = senza copia). */
+async function calSettimanaV2(db, offset, fresca) {
+  offset = Math.max(-8, Math.min(20, parseInt(offset, 10) || 0));
+  const lun = piuGiorni(luned(oggiRoma()), offset * 7), da = romaMs(lun, 0, 0), a = romaMs(piuGiorni(lun, 7), 0, 0) - 1;
+  const k = 'up_sett_' + lun.replace(/-/g, '');
+  if (!fresca) { const c = await memLeggi(db, k); if (c) { try { return JSON.parse(c); } catch (e) {} } }
+  const out = { da: lun, offset: offset, eventi: await upImpegni(db, da, a), aggiornato: Date.now(), link: await upLink(db) };
+  const t = JSON.stringify(out);
+  if (t.length < 400000) await memScrivi(db, k, t, UP_CACHE_SEC);
+  return out;
+}
+function offsetDi(data) { return Math.round(giorniTra(luned(oggiRoma()), luned(data)) / 7); }
+/** La lezione del calendario a cui corrisponde: { prossima (la prima non finita) | null, uguale (nome della prima uguale), fine (dell'ultima) }. */
+async function lezioneDaCalendarioV2(db, nome, data, gruppo) {
+  const vuoto = { prossima: null, uguale: '', fine: 0 };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(data || ''))) return vuoto;
+  const off = offsetDi(data);
+  if (off < -8 || off > 20) return vuoto;
+  let ev = [];
+  try { ev = (await calSettimanaV2(db, off)).eventi || []; } catch (e) { return vuoto; }   // calendario non raggiungibile: non si blocca nessuno
+  const ora = Date.now();
+  const stessi = ev.filter(x => !x.x && x.i && x.f && roma(Date.parse(x.i)).data === data && stessaLezione(nome, x.n) &&
+    (!gruppo || gruppo === 'Entrambi' || !x.g || x.g === 'Entrambi' || x.g === gruppo))
+    .map(x => ({ nome: x.n, i: Date.parse(x.i), f: Date.parse(x.f) })).sort((p, q) => p.i - q.i);
+  return { prossima: stessi.find(x => x.f > ora) || null, uguale: stessi.length ? stessi[0].nome : '', fine: stessi.length ? stessi[stessi.length - 1].f : 0 };
+}
+function giornoOra(ms, oggi) { const p = roma(ms); return oggi ? 'alle ' + p.ora : p.data.slice(8, 10) + '/' + p.data.slice(5, 7) + ' alle ' + p.ora; }
+/** Errore se è troppo presto: prima di 5 minuti dall'inizio della lezione del calendario. Restituisce cosa ha trovato. */
+async function richiediOrarioV2(db, nome, data, gruppo) {
+  const c = await lezioneDaCalendarioV2(db, nome, data, gruppo);
+  if (!c.prossima) return c;
+  const da = c.prossima.i - APRI_PRIMA_MIN * 60000;
+  if (Date.now() >= da) return c;
+  const oggi = oggiRoma() === data;
+  throw new Errore('Troppo presto: ' + c.prossima.nome + ' inizia ' + giornoOra(c.prossima.i, oggi) + ' (calendario). Potrai crearla o aprirla dalle ' + roma(da).ora + (oggi ? '' : ' di quel giorno') + ', ' + APRI_PRIMA_MIN + ' minuti prima.');
+}
+Object.assign(AREA_V2, {
+  async calendarioSettimana(x, offset) { return calSettimanaV2(x.db, offset); },
+  async suggerimentiLezione(x) {
+    const ora = Date.now(), out = [], visti = {};
+    let ev = [];
+    for (const o of [0, 1]) { try { ev = ev.concat((await calSettimanaV2(x.db, o)).eventi || []); } catch (e) {} }
+    const slot = {};
+    ev.filter(e => !e.x && e.i && e.f && Date.parse(e.f) > ora).forEach(e => {
+      const i = Date.parse(e.i), f = Date.parse(e.f), d = roma(i).data;
+      const k = d + '|' + lettere(e.n) + '|' + (e.g || '');
+      const s = slot[k];
+      if (s && i <= s.f + 30 * 60000) { s.f = Math.max(s.f, f); return; }
+      if (!s) slot[k] = { nome: e.n, data: d, gruppo: e.g || '', i: i, f: f, aula: e.a || '', docente: e.d || '', tipo: e.t || '' };
+    });
+    const perGruppo = {};
+    Object.keys(slot).map(k => slot[k]).sort((a, b) => a.i - b.i).forEach(s => {
+      const k = s.data + s.nome + s.gruppo, g = s.gruppo || '?';
+      if (visti[k] || (perGruppo[g] || 0) >= 5) return;
+      visti[k] = 1; perGruppo[g] = (perGruppo[g] || 0) + 1;
+      out.push({ nome: String(s.nome).slice(0, 80), data: s.data, gruppo: s.gruppo, inizio: roma(s.i).ora, fine: roma(s.f).ora, inCorso: s.i <= ora, aula: s.aula, docente: s.docente, tipo: s.tipo });
+    });
+    return out;
+  },
+  async gruppoDaCalendario(x, nome, data) {
+    if (lettere(nome).length < 4 || !/^\d{4}-\d{2}-\d{2}$/.test(String(data || ''))) return { gruppo: '' };
+    const off = offsetDi(data);
+    if (off < -8 || off > 20) return { gruppo: '' };
+    let ev = [];
+    try { ev = (await calSettimanaV2(x.db, off)).eventi || []; } catch (e) { return { gruppo: '', errore: true }; }
+    const stessi = ev.filter(e => !e.x && String(e.i).length && roma(Date.parse(e.i)).data === data && stessaLezione(nome, e.n));
+    if (!stessi.length) return { gruppo: '' };
+    const comune = stessi.find(e => e.g === 'Entrambi'), e = comune || stessi[0];
+    return { gruppo: comune ? 'Entrambi' : (e.g || ''), nome: e.n, ora: roma(Date.parse(e.i)).ora, aula: e.a || '' };
+  },
+  async provaCalendario(x) {
+    const log = [], db = x.db;
+    let link = await upLink(db);
+    try {
+      const info = upInfo(link), lun = luned(oggiRoma());
+      const ev = await upImpegni(db, romaMs(lun, 0, 0), romaMs(piuGiorni(lun, 14), 0, 0), log);
+      await memTogli(db, [0, 1].map(o => 'up_sett_' + piuGiorni(lun, o * 7).replace(/-/g, '')));
+      return { ok: true, link: info.link, predefinito: info.link === UP_LINK_PREDEFINITO, lezioni: ev.length, log: log };
+    } catch (e) {
+      return { ok: false, link: link, predefinito: link === UP_LINK_PREDEFINITO, errore: String(e.message || e), log: log };
+    }
+  },
+  async salvaCalendario(x, link) {
+    soloProprietario(x);
+    link = String(link || '').trim();
+    if (link) { upInfo(link); await propSalvaV2(x.db, 'UP_LINK', link.slice(0, 500)); } else await propSalvaV2(x.db, 'UP_LINK', null);
+    // le copie delle settimane erano del calendario vecchio
+    await x.db.prepare("DELETE FROM memoria WHERE k LIKE 'up\\_sett\\_%' ESCAPE '\\'").run();
+    return AREA_V2.provaCalendario(x);
   }
 });
 async function mioGruppoV2(db, c, email) {
@@ -1060,4 +1258,4 @@ export default {
     }
   }
 };
-export { AREA_V2, areaV2, passAccEmail, eliminaLezioneV2, lezDaRiga, accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
+export { stessaLezione, romaMs, luned, upMappa, lezioneDaCalendarioV2, AREA_V2, areaV2, passAccEmail, eliminaLezioneV2, lezDaRiga, accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
