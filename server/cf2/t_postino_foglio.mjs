@@ -52,4 +52,14 @@ quota = 50; r = await giro(); v(r === 'spedite 1', 'dopo quota');
 // destinatario fuori dominio arrivato comunque (difesa doppia)
 await env.DB.prepare("INSERT INTO posta (id, creata, a, oggetto, html) VALUES ('mx', 1, 'x@gmail.com', 'o', 'h')").run();
 r = await giro(); v(/non spedite 1/.test(r) && !mandate.some(m => m.to === 'x@gmail.com'), r);
+await env.DB.prepare("DELETE FROM posta WHERE id = 'mx'").run();
+// cf14: «rispondi a», copia nascosta e nome del rappresentante (PDF al professore)
+await W.accoda(env, { a: 'giuseppe.verdi@unifg.it', oggetto: 'PDF', html: 'x', rispondi: 'rapp.r.000003@studenti.unifg.it', ccn: 'rapp.r.000003@studenti.unifg.it', nome: 'Rappresentante R' });
+r = await giro(); const ul = mandate[mandate.length - 1];
+v(r === 'spedite 1' && ul.replyTo === 'rapp.r.000003@studenti.unifg.it' && ul.bcc === 'rapp.r.000003@studenti.unifg.it' && ul.name === 'Rappresentante R' && !ul.noReply, 'rispondi/ccn/nome ' + JSON.stringify(ul));
+await env.DB.prepare("INSERT INTO posta (id, creata, a, oggetto, html, ccn) VALUES ('my', 1, 'a@unifg.it', 'o', 'h', 'x@gmail.com')").run();
+r = await giro(); v(/non spedite 1/.test(r), 'ccn fuori dominio ' + r);
+await env.DB.prepare("DELETE FROM posta WHERE id = 'my'").run();
+quota = 1; await W.accoda(env, { a: 'a@unifg.it', oggetto: 'C', html: 'x', ccn: 'b@unifg.it' });
+r = await giro(); v(r === 'spedite 0', 'quota conta anche la copia ' + r); quota = 50;
 console.log(ok + '/' + (ok + no));

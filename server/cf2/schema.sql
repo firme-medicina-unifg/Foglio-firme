@@ -171,6 +171,9 @@ CREATE TABLE IF NOT EXISTS posta (
   allegati  TEXT,                 -- JSON [{nome, tipo, b64}]
   tentativi INTEGER NOT NULL DEFAULT 0,
   stato     INTEGER NOT NULL DEFAULT 0,   -- 0 in coda, 1 mandata, 2 rinuncia
-  errore    TEXT
+  errore    TEXT,
+  rispondi  TEXT,                 -- «rispondi a» (cf14)
+  ccn       TEXT,                 -- copia nascosta (cf14)
+  nome      TEXT                  -- nome del mittente (cf14)
 );
 CREATE INDEX IF NOT EXISTS posta_stato ON posta (stato, creata);
