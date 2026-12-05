@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf13';
+const VERSIONE = 'cf14';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -57,6 +57,8 @@ let PRONTO2 = false;
 async function prepara2(db) {
   if (PRONTO2) return;
   await db.batch(SCHEMA2.map(x => db.prepare(x)));
+  // cf14: colonne nuove della posta (la tabella c'è già sul server): ALTER una volta sola, poi l'errore «duplicate column» si ignora
+  for (const col of ['rispondi', 'ccn', 'nome']) { try { await db.prepare('ALTER TABLE posta ADD COLUMN ' + col + ' TEXT').run(); } catch (e) {} }
   PRONTO2 = true;
 }
 const MIGRA = {
@@ -116,14 +118,18 @@ async function accoda(env, m) {
     all = JSON.stringify(l);
   }
   if (html.length + (all ? all.length * 0.75 : 0) > POSTA_MAX_BYTE) return { err: 'Email troppo grande.' };
+  // cf14: «rispondi a», copia nascosta e nome del mittente (il PDF al professore parte a nome del rappresentante)
+  const rispondi = m.rispondi ? soloUnifg(m.rispondi) : '', ccn = m.ccn ? soloUnifg(m.ccn) : '';
+  if ((m.rispondi && !rispondi) || (m.ccn && !ccn)) return { err: 'Destinatario non valido: si scrive solo a indirizzi @unifg.it.' };
+  const nome = String(m.nome || '').replace(/[\r\n<>"]+/g, ' ').trim().slice(0, 80);
   const id = 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-  await env.DB.prepare('INSERT INTO posta (id, creata, a, oggetto, html, allegati) VALUES (?, ?, ?, ?, ?, ?)').bind(id, Date.now(), a, oggetto, html, all).run();
+  await env.DB.prepare('INSERT INTO posta (id, creata, a, oggetto, html, allegati, rispondi, ccn, nome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, Date.now(), a, oggetto, html, all, rispondi || null, ccn || null, nome || null).run();
   return { ok: true, id: id };
 }
 async function postaDaMandare(env, max) {
   await prepara2(env.DB);
   // in coda, al massimo POSTA_TENTATIVI; dopo un errore si riprova al giro dopo (il foglio gira ogni minuto)
-  const r = await env.DB.prepare('SELECT id, a, oggetto, html, allegati, tentativi FROM posta WHERE stato = 0 ORDER BY creata LIMIT ?').bind(Math.max(1, Math.min(20, +max || 10))).all();
+  const r = await env.DB.prepare('SELECT id, a, oggetto, html, allegati, tentativi, rispondi, ccn, nome FROM posta WHERE stato = 0 ORDER BY creata LIMIT ?').bind(Math.max(1, Math.min(20, +max || 10))).all();
   return { ok: true, posta: r.results || [] };
 }
 async function postaFatto(env, q) {
@@ -1080,6 +1086,163 @@ Object.assign(AREA_V2, {
     return AREA_V2.provaCalendario(x);
   }
 });
+/* --- cf14: email al professore (PDF e area) tramite il postino, link dell'area professore, revoca tessere, logo dei PDF --- */
+const LOGO_MAX_CARATTERI = 150000;
+async function limitaV2(db, nome, chi, max, sec) {
+  const fin = Math.floor(Date.now() / 1000 / sec), k = 'rl_' + nome + '_' + String(chi).slice(0, 120) + '_' + fin;
+  const r = await db.prepare('INSERT INTO memoria (k, v, scade) VALUES (?, \'1\', ?) ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1 RETURNING v').bind(k, (fin + 1) * sec * 1000 + 5000).first();
+  if (+((r && r.v) || 0) > max) {
+    if (+r.v === max + 1) await registraV2(db, chi, 'Limite superato', nome);
+    throw new Errore('Troppe richieste in poco tempo: aspetta qualche minuto e riprova.');
+  }
+}
+function escH(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function dataIt(key) {
+  const mesi = ['gennaio', 'febbraio', 'marzo', 'aprile', 'maggio', 'giugno', 'luglio', 'agosto', 'settembre', 'ottobre', 'novembre', 'dicembre'];
+  const p = String(key).split('-').map(Number);
+  return p.length === 3 ? p[2] + ' ' + mesi[p[1] - 1] + ' ' + p[0] : String(key);
+}
+function nomeGruppo(g) { g = gruppoV2(g); return g === 'Entrambi' ? 'pari e dispari' : g.toLowerCase(); }
+function nomeProf(email) {
+  return String(email || '').split('@')[0].split(/[._\-]+/).filter(p => p && !/^\d+$/.test(p) && !/^(prof|profssa|professore|professoressa|dott|dottssa|docente)$/i.test(p))
+    .map(p => { p = p.replace(/\d+/g, ''); return p.length === 1 ? p.toUpperCase() + '.' : p.charAt(0).toUpperCase() + p.slice(1).toLowerCase(); }).filter(Boolean).join(' ');
+}
+function emailProfOk(x, a) {
+  a = String(a || '').trim().toLowerCase();
+  if (!a) return false;
+  if (x.owner && emailCanonica(x.c.stato || {}, a) === emailCanonica(x.c.stato || {}, x.owner)) return true;
+  return DOMINIO.test(a) && !/[_0-9]/.test(a.split('@')[0]);
+}
+const ERR_EMAIL_PROF = 'Serve l\'email istituzionale di un professore (tipo nome.cognome@unifg.it, senza «_» e senza numeri): le email degli studenti non sono accettate.';
+/** I docenti del calendario per questa lezione (stesso giorno, stesso nome, gruppo compatibile, non annullata). */
+async function docentiCalendarioV2(db, nome, data, gruppo) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(data || ''))) return [];
+  const off = offsetDi(data);
+  if (off < -8 || off > 20) return [];
+  let ev = [];
+  try { ev = (await calSettimanaV2(db, off)).eventi || []; } catch (e) { return []; }
+  const out = [];
+  ev.filter(e => !e.x && e.i && e.d && roma(Date.parse(e.i)).data === data && stessaLezione(nome, e.n) && (!gruppo || gruppo === 'Entrambi' || !e.g || e.g === 'Entrambi' || e.g === gruppo))
+    .forEach(e => String(e.d).split(/\s*[,;]\s*/).forEach(n => { n = n.trim(); if (n && out.indexOf(n) < 0) out.push(n); }));
+  return out;
+}
+function emailDelDocente(email, docenti) {
+  const loc = lettere(String(email || '').split('@')[0].replace(/\d+/g, ''));
+  if (loc.length < 4) return false;
+  return (docenti || []).some(n => {
+    const w = String(n).split(/\s+/).map(lettere).filter(y => y && !/^(prof|profssa|professore|professoressa|dott|dottssa|dottoressa|dottore)$/.test(y));
+    if (!w.length || w.length > 5) return false;
+    const per = a => a.length <= 1 ? [a] : a.reduce((r, y, i) => r.concat(per(a.slice(0, i).concat(a.slice(i + 1))).map(q => [y].concat(q))), []);
+    return per(w).some(q => q.join('') === loc);
+  });
+}
+function linkProfV2(origine, lezId) { return origine + '/professore/?f=' + ID_FOGLIO + '&l=' + lezId; }
+async function nomeVeroV2(db, c, email) {
+  const m = matricolaDaEmail(c.stato || {}, email);
+  if (m) { const s = await db.prepare('SELECT nome, cognome FROM studenti WHERE matricola = ?').bind(m).first(); if (s) return maiuscole(s.nome) + ' ' + maiuscole(s.cognome); }
+  const t = /^([^.@]+)/.exec(String(email || ''));
+  return t ? t[1].split(/[_\-]+/).filter(Boolean).map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ') : '';
+}
+async function logoV2(db) { return propV2(db, 'LOGO_PDF'); }
+/** Generazione delle tessere su Cloudflare (dopo lo scambio sostituisce stato.gen del foglio). */
+async function genTessereV2(db) { return (await propV2(db, 'TESSERE_GEN')) || '0'; }
+/** Revoca della singola persona: vale per le tessere nate prima della revoca (come tesseraVerificaV2_ del foglio). */
+async function tesseraRevocataV2(db, c, email, scadeMs) {
+  const r = String(await propV2(db, 'REVOCA_' + emailCanonica(c.stato || {}, email)) || '').split('|');
+  return r[0] === 'R' && scadeMs - TESSERA_GIORNI * 86400000 < (+r[1] || 0);
+}
+Object.assign(AREA_V2, {
+  async inviaPdfProfessore(x, d) {
+    const db = x.db;
+    d = d || {};
+    const lez = await trovaLezioneV2(db, d.id);
+    const a = String(d.a || '').trim().toLowerCase();
+    if (!emailProfOk(x, a)) { await registraV2(db, x.email, 'Email professore rifiutata', 'PDF di ' + lez.nome + ' → ' + a.slice(0, 80)); throw new Errore(ERR_EMAIL_PROF); }
+    await limitaV2(db, 'pdfprof', x.email, 20, 3600);
+    const b64 = String(d.b64 || '');
+    if (!b64 || b64.length > 18000000 || !/^[A-Za-z0-9+/=]+$/.test(b64)) throw new Errore('PDF mancante o troppo grande.');
+    const nomeFile = String(d.nomeFile || 'firme.pdf').replace(/[\\/:*?"<>|\r\n]/g, '-').slice(0, 120);
+    const oggetto = String(d.oggetto || '').trim().slice(0, 200) || ('Foglio firme ' + lez.nome + ' del ' + dataIt(lez.data));
+    const testo = String(d.testo || '').trim().slice(0, 4000);
+    const q = await accoda({ DB: db }, { a: a, oggetto: oggetto, allegati: [{ nome: nomeFile, tipo: 'application/pdf', b64: b64 }],
+      html: '<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.5">' + escH(testo).replace(/\n/g, '<br>') + '</div>',
+      rispondi: x.email, nome: (await nomeVeroV2(db, x.c, x.email)) || 'Foglio firme', ccn: d.copia ? x.email : '' });
+    if (q.err) throw new Errore(q.err);
+    if (!lez.profFisso) await db.prepare('UPDATE lezioni SET prof = ? WHERE id = ?').bind(testoSicuro(a), lez.id).run();   // professore del calendario bloccato: l'area resta sua
+    return { ok: true, a: a, coda: true };
+  },
+  async inviaQrProfessore(x, d) {
+    const db = x.db;
+    d = d || {};
+    const lez = await trovaLezioneV2(db, d.id);
+    const a = String(d.email || '').trim().toLowerCase();
+    if (!emailProfOk(x, a)) { await registraV2(db, x.email, 'Email professore rifiutata', lez.nome + ' → ' + a.slice(0, 80)); throw new Errore(ERR_EMAIL_PROF); }
+    const st = x.c.stato || {}, fisso = lez.profFisso;
+    if (fisso && emailCanonica(st, fisso) !== emailCanonica(st, a)) {
+      await registraV2(db, x.email, 'Area professore: altro invio rifiutato', lez.nome + ' → ' + a.slice(0, 80) + ' (già di ' + fisso + ')');
+      throw new Errore('L\'area professore di questa lezione è già stata mandata a ' + fisso + ', il professore del calendario: non si può più mandare a nessun altro.');
+    }
+    await limitaV2(db, 'qrprof', x.email, 20, 3600);
+    const oraFisso = !!fisso || emailDelDocente(a, await docentiCalendarioV2(db, lez.nome, lez.data, lez.gruppo));
+    const link = linkProfV2(x.origine, lez.id), quando = dataIt(lez.data), np = nomeProf(a);
+    const q = await accoda({ DB: db }, { a: a, oggetto: 'La sua area per le presenze · ' + lez.nome + ' del ' + quando,
+      html: '<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.55;color:#151923">' +
+        '<p>' + escH('Gentile Prof./Prof.ssa' + (np ? ' ' + np : '') + ',') + '</p>' +
+        '<p>per la lezione di <b>' + escH(lez.nome) + '</b> del ' + quando + ' (gruppo ' + nomeGruppo(lez.gruppo) + ') gli studenti firmano la presenza con il link della lezione.</p>' +
+        '<p>A inizio lezione apra questo link dal computer collegato al proiettore, entrando con il suo account istituzionale <b>' + escH(a) + '</b>:</p>' +
+        '<p style="margin:22px 0"><a href="' + link + '" style="background:#1d3a8a;color:#ffffff;text-decoration:none;padding:13px 22px;border-radius:10px;font-weight:bold;display:inline-block">Apri la sua area</a></p>' +
+        '<p>Nella sua area trova:</p><ul>' +
+        '<li><b>Chi ha firmato</b>, in tempo reale, con la firma;</li>' +
+        '<li><b>Contrappello</b> (fino a 2 per lezione, disponibile 30 minuti dopo l\'inizio): un QR che cambia ogni 5 secondi per far rifirmare i presenti, poi l\'elenco con chi ha rifirmato e chi era già uscito, scaricabile in PDF;</li>' +
+        '<li><b>Jarvis</b>, l\'assistente.</li></ul>' +
+        '<p style="color:#596074;font-size:13px">La pagina si apre solo con il suo account istituzionale e il link vale solo il giorno della lezione (fino alle 23:59 del ' + quando + ').</p>' +
+        '<p>Grazie,<br>Script<br><span style="color:#596074">Il foglio firme dei rappresentanti degli studenti</span></p>' +
+        '<p style="color:#8a90a2;font-size:12px">Email automatica: non rispondere a questo messaggio.</p></div>' });
+    if (q.err) throw new Errore(q.err);
+    const st2 = [db.prepare('UPDATE lezioni SET prof = ? WHERE id = ?').bind(testoSicuro(a), lez.id)];
+    if (oraFisso && !fisso) st2.push(db.prepare('UPDATE lezioni SET prof_fisso = ? WHERE id = ?').bind(a, lez.id));   // dal primo invio al professore del calendario: solo lui
+    await db.batch(st2);
+    await registraV2(db, x.email, 'QR inviato al professore', lez.nome + ' → ' + a + (oraFisso ? ' (professore del calendario: bloccato)' : ''));
+    return { ok: true, email: a, profFisso: oraFisso };   // il link non torna indietro: lo riceve solo lui
+  },
+  async linkAreaProfProprietario(x, id) {
+    if (x.email !== x.owner) { await registraV2(x.db, x.email, 'Accesso negato', 'contrappello libero'); throw new Errore('Solo il proprietario può farlo.'); }
+    const lez = await trovaLezioneV2(x.db, id);
+    await registraV2(x.db, x.email, 'Contrappello libero', 'il proprietario apre l\'area professore di ' + lez.nome);
+    return linkProfV2(x.origine, lez.id);
+  },
+  async salvaPdfSuDrive() { throw new Errore('Su Cloudflare il PDF non va più su Drive: usa «Scarica PDF».'); },
+  async revocaTessere(x) {
+    soloProprietario(x);
+    await propSalvaV2(x.db, 'TESSERE_GEN', Date.now().toString(36));
+    await registraV2(x.db, x.email, 'Firma veloce', 'tutte le tessere revocate');
+    return true;
+  },
+  async revocaTessera(x, email) {
+    soloProprietario(x);
+    email = String(email || '').trim().toLowerCase();
+    if (!DOMINIO.test(email)) throw new Errore('Scrivi l\'email UNIFG dello studente.');
+    await propSalvaV2(x.db, 'REVOCA_' + emailCanonica(x.c.stato || {}, email), 'R|' + Date.now());
+    await registraV2(x.db, x.email, 'Firma veloce', 'tessera revocata: ' + email);
+    return true;
+  },
+  async salvaLogoPdf(x, o) {
+    soloProprietario(x);
+    let t = '';
+    if (o) {
+      const d = String(o.d || ''), w = Math.round(Number(o.w)), h = Math.round(Number(o.h));
+      if (!/^data:image\/(png|jpeg);base64,[A-Za-z0-9+\/=]+$/.test(d)) throw new Errore('Il logo deve essere un\'immagine PNG o JPG.');
+      if (!(w > 0 && h > 0 && w <= 2000 && h <= 2000)) throw new Errore('Dimensioni del logo non valide.');
+      t = JSON.stringify({ w: w, h: h, d: d });
+      if (t.length > LOGO_MAX_CARATTERI) throw new Errore('Il logo è troppo pesante: usa un\'immagine più piccola.');
+    }
+    await propSalvaV2(x.db, 'LOGO_PDF', t || null);
+    await registraV2(x.db, x.email, 'Logo nei PDF', t ? 'logo caricato' : 'logo tolto');
+    return t;
+  },
+  /** Apertura dell'area: come apriAdmin_ del foglio (logo e chi sei; la memoria veloce non serve più). */
+  async apriArea(x) { return { versione: VERSIONE, logo: await logoV2(x.db), io: x.email, pre: null, vecchi: '' }; }
+});
 async function mioGruppoV2(db, c, email) {
   const m = matricolaDaEmail(c.stato || {}, email);
   if (!m) return '';
@@ -1258,4 +1421,4 @@ export default {
     }
   }
 };
-export { stessaLezione, romaMs, luned, upMappa, lezioneDaCalendarioV2, AREA_V2, areaV2, passAccEmail, eliminaLezioneV2, lezDaRiga, accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
+export { emailProfOk, emailDelDocente, genTessereV2, tesseraRevocataV2, stessaLezione, romaMs, luned, upMappa, lezioneDaCalendarioV2, AREA_V2, areaV2, passAccEmail, eliminaLezioneV2, lezDaRiga, accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
