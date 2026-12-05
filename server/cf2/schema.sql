@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS registro (
   firma       TEXT NOT NULL DEFAULT '', -- data:image/png;base64,…
   uscita      TEXT NOT NULL DEFAULT '', -- HH:mm facoltativo
   dispositivo TEXT NOT NULL DEFAULT '',
-  impronta    TEXT NOT NULL DEFAULT ''
+  impronta    TEXT NOT NULL DEFAULT '',
+  idem        TEXT                      -- cf16: la stessa firma rimandata
 );
 CREATE UNIQUE INDEX IF NOT EXISTS registro_lez_mat ON registro (lez, matricola);
 CREATE INDEX IF NOT EXISTS registro_mat ON registro (matricola);
@@ -59,7 +60,8 @@ CREATE TABLE IF NOT EXISTS rifirme_reg (
   matricola   TEXT NOT NULL,
   firma       TEXT NOT NULL DEFAULT '',
   dispositivo TEXT NOT NULL DEFAULT '',
-  impronta    TEXT NOT NULL DEFAULT ''
+  impronta    TEXT NOT NULL DEFAULT '',
+  idem        TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS rifirme_reg_lez_n_mat ON rifirme_reg (lez, n, matricola);
 

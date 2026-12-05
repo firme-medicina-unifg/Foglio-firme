@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf15';
+const VERSIONE = 'cf16';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -59,6 +59,7 @@ async function prepara2(db) {
   await db.batch(SCHEMA2.map(x => db.prepare(x)));
   // cf14: colonne nuove della posta (la tabella c'è già sul server): ALTER una volta sola, poi l'errore «duplicate column» si ignora
   for (const col of ['rispondi', 'ccn', 'nome']) { try { await db.prepare('ALTER TABLE posta ADD COLUMN ' + col + ' TEXT').run(); } catch (e) {} }
+  for (const t of ['registro', 'rifirme_reg']) { try { await db.prepare('ALTER TABLE ' + t + ' ADD COLUMN idem TEXT').run(); } catch (e) {} }   // cf16: la stessa firma rimandata
   PRONTO2 = true;
 }
 const MIGRA = {
@@ -146,10 +147,10 @@ async function postaFatto(env, q) {
 let CONF = null, CONF_T = 0;
 async function conf(db, fresca) {
   if (!fresca && CONF && Date.now() - CONF_T < 5000) return CONF;
-  const r = await db.prepare("SELECT k, v FROM conf WHERE k IN ('chiave','segreto','stato','stud','glob')").all();
+  const r = await db.prepare("SELECT k, v FROM conf WHERE k IN ('chiave','segreto','stato','stud','glob','v2')").all();
   const o = {};
   (r.results || []).forEach(x => { o[x.k] = x.v; });
-  CONF = { chiave: o.chiave || '', segreto: o.segreto || '', stato: o.stato ? JSON.parse(o.stato) : null, stud: o.stud ? JSON.parse(o.stud) : null, glob: o.glob ? JSON.parse(o.glob) : null };
+  CONF = { chiave: o.chiave || '', segreto: o.segreto || '', stato: o.stato ? JSON.parse(o.stato) : null, stud: o.stud ? JSON.parse(o.stud) : null, glob: o.glob ? JSON.parse(o.glob) : null, v2: o.v2 === '1' };
   CONF_T = Date.now();
   return CONF;
 }
@@ -523,6 +524,7 @@ async function pagina(req, env) {
   if (!q || typeof q !== 'object' || typeof q.fn !== 'string') return aGoogle('richiesta');
   await prepara(env.DB);
   const c = await conf(env.DB);
+  if (c.segreto && c.v2) return paginaV2(env, c, q, req, arrivo);   // cf16: dopo lo scambio tutto qui, niente Google
   if (!c.segreto || !c.stato || !c.stud || Date.now() - (c.stato.ts || 0) > STATO_MAX_MS || !c.stato.attivo) return aGoogle('stato');
   const tess = await tessera(c, q.t, q.d);
   if (!tess) return aGoogle('tessera');
@@ -592,6 +594,7 @@ async function accedi(req, env) {
   // firma: matricola nell'email e negli elenchi (come attivaFirmaVeloce)
   const dev = String(q.d || '');
   if (!/^[A-Za-z0-9_\-]{16,48}$/.test(dev)) return { err: 'Questo browser non permette di salvare l\'accesso (navigazione privata?): apri il link con il browser normale.' };
+  if (c.v2) { await prepara2(env.DB); return accediFirmaV2(env, c, email, dev); }   // cf16: dopo lo scambio
   if (!c.stud) return { err: 'Il sito si sta aggiornando: riprova tra un minuto.' };
   const mat = matricolaDaEmail(c.stato, email);
   if (!mat) return { err: 'L\'indirizzo ' + email + ' non contiene la matricola, quindi non so chi sei: scrivi ai rappresentanti.' };
@@ -1605,6 +1608,338 @@ const PROF_V2 = {
     return { ok: true, a: a, coda: true };
   }
 };
+/* =====================================================================================================================
+ *  cf16 — FIRMA E CONTRAPPELLO DEGLI STUDENTI SU D1 (pezzo 6). Valgono SOLO dopo lo scambio (conf v2 = '1'):
+ *  le firme si scrivono direttamente in «registro» / «rifirme_reg», con le stesse regole e gli stessi messaggi del foglio
+ *  (verificaStudente, invia, verificaCp_, inviaContrappello, infoLezione). Non c'è più Google a cui passare la palla:
+ *  ogni «no» è definitivo e con il messaggio giusto. Prima dello scambio la firma resta quella di sempre (foglio).
+ * ===================================================================================================================== */
+const MSG_INCOGNITO = 'Dalla navigazione in incognito non si può firmare: apri il link nel browser normale.';
+const MSG_STESSO_TELEFONO = 'Da questo telefono ha già firmato un altro account per questa lezione: ognuno firma dal proprio telefono. Se il tuo è scarico o rotto, scrivi ai rappresentanti con «Non riesco a firmare».';
+const MSG_SENZA_MATRICOLA = 'L\'indirizzo del tuo account non contiene la matricola, quindi il sito non può sapere che questa matricola è la tua: non puoi firmare da solo. Manda la richiesta ai rappresentanti con «Non riesco a firmare»: ti aggiungono loro.';
+const MSG_CP_SENZA_FIRMA = 'Il contrappello è solo per chi ha già firmato questa lezione con il link: tu non risulti tra le firme. Se eri in aula e non ci sei riuscito, manda la richiesta ai rappresentanti.';
+const MSG_LINK_SCADUTO = 'Il link di questa lezione è scaduto: vale ' + LINK_DURATA_MIN + ' minuti dalla creazione.';
+const MSG_CHIUSE = 'Le firme per questa lezione sono chiuse.';
+const MSG_AREA_PROF = 'Il link di questa lezione non è ancora attivo: i rappresentanti devono prima mandare al professore la sua area. Riprova tra poco.';
+const IMPRONTA_MS = 3 * 60000;
+let ALIAS_V2 = null, ALIAS_V2_T = 0;
+async function modoV2(db) {
+  const r = await db.prepare("SELECT v FROM conf WHERE k = 'v2'").first();
+  return !!(r && r.v === '1');
+}
+/** La configurazione «v2»: segreto e glob di sempre, ma generazione delle tessere e matricole vecchie dal database. */
+async function confV2(env, c) {
+  if (!ALIAS_V2 || Date.now() - ALIAS_V2_T > 30000) {
+    const a = {};
+    ((await env.DB.prepare('SELECT vecchia, nuova FROM alias').all()).results || []).forEach(r => { a[String(r.vecchia).toUpperCase()] = String(r.nuova).toUpperCase(); });
+    ALIAS_V2 = a; ALIAS_V2_T = Date.now();
+  }
+  const gen = await genTessereV2(env.DB);
+  return { segreto: c.segreto, glob: c.glob || {}, v2: true, stato: { alias: ALIAS_V2, gen: gen, pgen: (c.stato && c.stato.pgen) || '0', rinnovaGiorni: 15 } };
+}
+function matricolaGrezza(email) { const m = String(email || '').match(/[._](\d{4,8})@/); return m ? m[1] : ''; }
+async function studenteV2(db, m) {
+  const r = await db.prepare('SELECT matricola, cognome, nome, gruppo FROM studenti WHERE matricola = ?').bind(String(m).toUpperCase()).first();
+  return r ? { matricola: String(r.matricola).toUpperCase(), cognome: maiuscole(r.cognome), nome: maiuscole(r.nome), gruppo: r.gruppo } : null;
+}
+/** La tessera, con le regole del foglio (tesseraVerificaV2_): generazione, revoca della persona, elenchi. */
+async function tesseraV2(env, c2, t, dev) {
+  const tess = await tessera(c2, t, dev);
+  if (!tess) return { err: 'Tessera non valida o scaduta: entra di nuovo con Google (una volta sola).', codice: 'TESSERA' };
+  const p = String(daB64urlSicuro(String(t).split('.')[0])).split('|');
+  const scade = parseInt(p[4], 36) * 1000;
+  if (await tesseraRevocataV2(env.DB, c2, tess.email, scade)) return { err: 'Questa tessera è stata revocata: entra di nuovo con Google.', codice: 'TESSERA' };
+  const mat = matricolaDaEmail(c2.stato, tess.email);
+  if (!mat || !(await studenteV2(env.DB, mat))) return { err: 'La tua matricola non è più negli elenchi di questa classe: scrivi ai rappresentanti.', codice: 'ELENCO' };
+  return tess;
+}
+function daB64urlSicuro(x) { try { return daB64url(x); } catch (e) { return ''; } }
+/** Come controllaStudente_ del foglio (il collegamento automatico della matricola vecchia lo fa ancora Jarvis). */
+async function controllaStudenteV2(x, email, nome, cognome, matricola, gruppo, legata) {
+  const db = x.db, st = x.c.stato;
+  gruppo = gruppoV2(gruppo);
+  if (email && !matricolaDaEmail(st, email) && !(legata && legata === matricola)) {
+    await registraV2(db, email, 'Firma bloccata: account senza matricola', email + ' ha provato a usare la matricola ' + String(matricola).slice(0, 20));
+    throw new Errore(MSG_SENZA_MATRICOLA);
+  }
+  const altro = gruppo === 'Pari' ? 'Dispari' : gruppo === 'Dispari' ? 'Pari' : '';
+  const mEmail = matricolaDaEmail(st, email);
+  if (mEmail && mEmail !== matricola) {
+    const grezza = matricolaGrezza(email);
+    const vecchia = grezza === mEmail && !(await studenteV2(db, grezza));
+    throw new Errore('La matricola non corrisponde alla tua email universitaria. Ognuno firma solo per sé.' +
+      (vecchia ? ' Se hai cambiato corso o superato il semestre filtro e la tua email ha ancora la matricola vecchia (' + grezza + '), controlla di aver scritto nome e cognome come nell\'elenco: il collegamento alla matricola nuova è automatico solo se corrispondono al nome della tua email. Altrimenti chiedi a Jarvis.' : ''));
+  }
+  const s = await studenteV2(db, matricola);
+  if (!s || (gruppo !== 'Entrambi' && s.gruppo !== gruppo)) {
+    if (altro && ((s && s.gruppo === altro) || (!s && gruppoMatricola(matricola) === altro)))
+      throw new Errore('La matricola ' + matricola + ' è del gruppo ' + altro.toLowerCase() + ': questa lezione è per il gruppo ' + gruppo.toLowerCase() + '.');
+    if (!(await iscrittiV2(db, gruppo))) throw new Errore('L\'elenco del gruppo ' + gruppo.toLowerCase() + ' è vuoto: avvisa chi ha creato il foglio.');
+    throw new Errore('La matricola ' + matricola + ' non è nell\'elenco di questa classe.');
+  }
+  if (!nomeTorna([s.cognome, s.nome], nome, cognome)) throw new Errore('Nome e cognome non corrispondono alla matricola ' + matricola + '. Scrivili come risultano all\'iscrizione.');
+  return s;
+}
+async function lezFirmaV2(x, l) {
+  const lez = await trovaLezioneV2(x.db, l);
+  if (serveProf(lez)) throw new Errore(MSG_AREA_PROF);
+  return lez;
+}
+function lezApertaV2(lez) {
+  if (lez.scaduta) throw new Errore(MSG_LINK_SCADUTO);
+  if (!lez.aperta) throw new Errore(MSG_CHIUSE);
+}
+async function incognitoV2(x, d, lez, cosa) {
+  if (d && d.priv === true) {
+    await registraV2(x.db, x.email, 'Firma bloccata: incognito', cosa + ' ' + lez.nome + ' · ' + x.email + ' ha provato a firmare da una finestra in incognito');
+    throw new Errore(MSG_INCOGNITO);
+  }
+}
+async function nonToltoV2(x, lez, matricola) { if (await toltoV2(x.db, x.c, lez.id, matricola, x.email)) throw new Errore(MSG_TOLTO); }
+/** Ha già firmato? '' | 'email' | 'matricola' | 'dispositivo' | {stessa: true} (la stessa firma rimandata). */
+async function giaFirmatoV2(x, tab, lezId, n, matricola, disp, idem) {
+  const st = x.c.stato, ce = emailCanonica(st, x.email);
+  const r = ((await x.db.prepare('SELECT email, matricola, dispositivo, idem FROM ' + tab + ' WHERE lez = ?' + (n ? ' AND n = ' + (+n) : '')).bind(lezId).all()).results || []);
+  const mia = r.find(y => y.email && emailCanonica(st, y.email) === ce);
+  if (mia && idem && mia.idem === idem) return { stessa: true };
+  if (mia) return 'email';
+  if (r.some(y => String(y.matricola).toUpperCase() === matricola)) return 'matricola';
+  if (disp && r.some(y => y.dispositivo === disp && emailCanonica(st, y.email || '') !== ce)) return 'dispositivo';
+  return '';
+}
+async function improntaV2(x, tab, lezId, n, imp, cosa, lezNome) {
+  if (!imp) return;
+  const st = x.c.stato, ce = emailCanonica(st, x.email);
+  const r = ((await x.db.prepare('SELECT email FROM ' + tab + ' WHERE lez = ?' + (n ? ' AND n = ' + (+n) : '') + ' AND impronta = ? AND ora > ?').bind(lezId, imp, Date.now() - IMPRONTA_MS).all()).results || [])
+    .filter(y => emailCanonica(st, y.email) !== ce);
+  if (r.length) await registraV2(x.db, x.email, 'Stesso telefono?', cosa + ' ' + lezNome + ': ' + x.email + ' ha firmato da un telefono con la stessa impronta di ' + r.map(y => y.email).join(', ') + ' (pochi minuti prima). Può essere un caso (stesso modello) o un cambio di account in incognito: da controllare.');
+}
+function dispV2(d) { const v = String(d || ''); return /^[A-Za-z0-9_-]{16,48}$/.test(v) ? v : ''; }
+function idemV2(d) { const v = String(d || ''); return /^[A-Za-z0-9]{10,40}$/.test(v) ? v : ''; }
+function impV2(d) { const v = String(d || ''); return /^[a-z0-9]{6,24}$/.test(v) ? v : ''; }
+function firmaStudente(f) {
+  f = String(f || '');
+  if (!/^data:image\/png;base64,[A-Za-z0-9+\/=]+$/.test(f)) throw new Errore('Firma mancante, riprova.');
+  if (f.length > MAX_FIRMA) throw new Errore('Firma troppo grande: cancella e rifalla più piccola.');
+  return f;
+}
+function uscitaStudente(lez, v) {
+  const t = String(v || '').trim().replace('.', ':');
+  if (!t) return '';
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(t);
+  if (!m) throw new Errore('Orario di uscita non valido: usa il formato 11:30, oppure lascialo vuoto.');
+  const u = ('0' + m[1]).slice(-2) + ':' + m[2];
+  if (lez.data !== oggiRoma()) throw new Errore('L\'orario di uscita si indica solo il giorno della lezione. Per correzioni scrivi ai rappresentanti.');
+  const ora = roma(Date.now()).ora;
+  if (minuti(u) < minuti(ora) - 1) throw new Errore('L\'orario di uscita deve essere da adesso in poi: ora sono le ' + ora + '. Non si può indicare un orario già passato.');
+  return u;
+}
+async function erroreGiaV2(x, chi, matricola, lez, cp) {
+  if (chi === 'dispositivo') {
+    await registraV2(x.db, x.email, 'Firma bloccata: stesso telefono', (cp ? 'contrappello ' : '') + lez.nome + ' · ' + x.email + ' ha provato a ' + (cp ? 'rifirmare' : 'firmare') + ' da un telefono già usato da un altro account');
+    return new Errore(cp ? 'Da questo telefono ha già rifirmato un altro account per questo contrappello: ognuno rifirma dal proprio telefono.' : MSG_STESSO_TELEFONO);
+  }
+  if (cp) return new Errore('Hai già firmato questo contrappello.');
+  return new Errore(chi === 'email' ? 'Con questa email hai già firmato per questa lezione.' : 'La matricola ' + matricola + ' ha già firmato per questa lezione.');
+}
+/** La firma «normale» di questa persona per la lezione: {matricola, uscita} o null. */
+async function miaFirmaV2(x, lezId) {
+  const st = x.c.stato, ce = emailCanonica(st, x.email), mt = matricolaDaEmail(st, x.email);
+  const r = ((await x.db.prepare('SELECT email, matricola, uscita, cognome, nome FROM registro WHERE lez = ?').bind(lezId).all()).results || [])
+    .find(y => (y.email && emailCanonica(st, y.email) === ce) || (mt && String(y.matricola).toUpperCase() === mt));
+  return r ? { matricola: String(r.matricola).toUpperCase(), uscita: r.uscita || '', nome: maiuscole(r.nome), cognome: maiuscole(r.cognome) } : null;
+}
+async function cpDiV2(x, lez, n) {
+  n = /^[12]$/.test(String(n)) ? +n : 0;
+  if (!n) throw new Errore('Contrappello non valido.');
+  const c = (await cpListaV2(x.db, lez.id)).find(y => y.n === n);
+  if (!c) throw new Errore('Contrappello non valido.');
+  return c;
+}
+function cpFirmabileV2(c) { return Date.now() < (c.fine || (c.inizio + CP_DURATA_MAX_MS)) + 3 * 60000; }
+/** verificaCp_ del foglio. */
+async function verificaCpV2(x, lez, d, senzaDoppioni) {
+  const c = await cpDiV2(x, lez, d.cp), n = c.n, chiave = chiaveCp(lez.id, n);
+  if (!(await passValido(x.c, chiave, x.email, d.pass))) {
+    await registraV2(x.db, x.email, 'Contrappello senza QR', 'tentativo di firmare il contrappello di ' + lez.nome + ' senza aver inquadrato il QR');
+    throw new Errore('Per il contrappello inquadra con la fotocamera il QR proiettato in aula.');
+  }
+  const mia = await miaFirmaV2(x, lez.id);
+  if (mia && mia.uscita && minuti(mia.uscita) <= minuti(roma(c.inizio).ora) + margineCp(c))
+    throw new Errore('Sei già nella lista del contrappello: avevi indicato l\'uscita alle ' + mia.uscita + '. Non devi firmare di nuovo.');
+  if (!cpFirmabileV2(c)) throw new Errore('Il contrappello è chiuso.');
+  const matricola = alias(x.c.stato, d.matricola);
+  await nonToltoV2(x, lez, matricola);
+  const legata = !matricolaDaEmail(x.c.stato, x.email) && mia ? mia.matricola : '';
+  const s = await controllaStudenteV2(x, x.email, d.nome, d.cognome, matricola, lez.gruppo, legata);
+  if (!mia) {
+    await registraV2(x.db, x.email, 'Contrappello senza firma', lez.nome + ' · ' + x.email + ' ha provato a rifirmare il contrappello senza aver firmato la lezione con il link');
+    throw new Errore(MSG_CP_SENZA_FIRMA);
+  }
+  if (!senzaDoppioni) {
+    const chi = await giaFirmatoV2(x, 'rifirme_reg', lez.id, n, s.matricola, dispV2(d.disp), '');
+    if (chi) throw await erroreGiaV2(x, chi, s.matricola, lez, true);
+  }
+  return { nome: s.nome, cognome: s.cognome, matricola: s.matricola, n: n };
+}
+const FIRMA_V2 = {
+  async verificaStudente(x, d) {
+    await limitaV2(x.db, 'dati', x.email, 25, 600);
+    const lez = await lezFirmaV2(x, d.l);
+    await incognitoV2(x, d, lez, d.cp ? 'Contrappello' : 'Firma');
+    if (d.cp) return verificaCpV2(x, lez, d);
+    lezApertaV2(lez);
+    const matricola = alias(x.c.stato, d.matricola);
+    await nonToltoV2(x, lez, matricola);
+    const s = await controllaStudenteV2(x, x.email, d.nome, d.cognome, matricola, lez.gruppo);
+    const chi = await giaFirmatoV2(x, 'registro', lez.id, 0, matricola, dispV2(d.disp), '');
+    if (chi) throw await erroreGiaV2(x, chi, matricola, lez, false);
+    return { nome: s.nome, cognome: s.cognome, matricola: s.matricola };
+  },
+  async invia(x, d, arrivo) {
+    const idem = idemV2(d.idem);
+    const lez = await lezFirmaV2(x, d.l);
+    if (idem) {   // la stessa firma rimandata (rete caduta dopo l'invio): già registrata, si risponde «fatto»
+      const g = await giaFirmatoV2(x, 'registro', lez.id, 0, '-', '', idem);
+      if (g && g.stessa) { const m = await miaFirmaV2(x, lez.id); return { nome: m ? m.nome : '', email: x.email, mail: false, limite: true, cf: 1, v2: 1, t: { prima: 0, fila: 0, foglio: 0, tot: Date.now() - arrivo } }; }
+    }
+    await limitaV2(x.db, 'firma', x.email, 10, 600);
+    lezApertaV2(lez);
+    const matricola = alias(x.c.stato, d.matricola);
+    if (!/^[A-Z0-9]{3,20}$/.test(matricola)) throw new Errore('Matricola non valida: solo cifre e lettere.');
+    await nonToltoV2(x, lez, matricola);
+    const s = await controllaStudenteV2(x, x.email, d.nome, d.cognome, matricola, lez.gruppo);
+    const uscita = uscitaStudente(lez, d.uscita);
+    const firma = firmaStudente(d.firma);
+    await incognitoV2(x, d, lez, 'Firma');
+    const disp = dispV2(d.disp), imp = impV2(d.imp);
+    const chi = await giaFirmatoV2(x, 'registro', lez.id, 0, matricola, disp, '');
+    if (chi) throw await erroreGiaV2(x, chi, matricola, lez, false);
+    const t1 = Date.now();
+    // l'ultimo controllo e la scrittura insieme: la riga si scrive SOLO se la lezione è ancora aperta in questo istante
+    // (stesso «fino» letto prima) e nessuno ha firmato nel frattempo con quella matricola (indice unico)
+    let r;
+    try {
+      r = await x.db.prepare('INSERT INTO registro (id, lez, ora, email, cognome, nome, matricola, firma, uscita, dispositivo, impronta, idem) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM lezioni WHERE id = ? AND aperta = 1 AND (fino IS NULL OR fino > ?))')
+        .bind(nuovoIdV2(), lez.id, Date.now(), x.email, s.cognome, s.nome, s.matricola, firma, uscita, disp, imp, idem || null, lez.id, Date.now()).run();
+    } catch (e) {
+      if (/UNIQUE/i.test(String(e && e.message))) throw new Errore('La matricola ' + matricola + ' ha già firmato per questa lezione.');
+      throw e;
+    }
+    if (!r.meta || !r.meta.changes) {
+      const l2 = await trovaLezioneV2(x.db, lez.id);
+      throw new Errore(l2.scaduta ? MSG_LINK_SCADUTO : MSG_CHIUSE);
+    }
+    try { await improntaV2(x, 'registro', lez.id, 0, imp, 'Firma', lez.nome); } catch (e) {}
+    return { nome: s.nome, email: x.email, mail: false, limite: true, cf: 1, v2: 1, t: { prima: t1 - arrivo, fila: 0, foglio: Date.now() - t1, tot: Date.now() - arrivo } };
+  },
+  async inviaContrappello(x, d) {
+    const idem = idemV2(d.idem);
+    const lez = await lezFirmaV2(x, d.l);
+    if (idem) {
+      const c0 = (await cpListaV2(x.db, lez.id)).find(y => y.n === +d.cp);
+      if (c0) { const g = await giaFirmatoV2(x, 'rifirme_reg', lez.id, c0.n, '-', '', idem); if (g && g.stessa) return { nome: '', n: c0.n, email: x.email, cf: 1, v2: 1 }; }
+    }
+    await limitaV2(x.db, 'cpfirma', x.email, 10, 600);
+    const s = await verificaCpV2(x, lez, d, true);
+    const firma = firmaStudente(d.firma);
+    await incognitoV2(x, d, lez, 'Contrappello');
+    const disp = dispV2(d.disp), imp = impV2(d.imp);
+    const chi = await giaFirmatoV2(x, 'rifirme_reg', lez.id, s.n, s.matricola, disp, '');
+    if (chi) throw await erroreGiaV2(x, chi, s.matricola, lez, true);
+    try {
+      await x.db.prepare('INSERT INTO rifirme_reg (id, lez, n, ora, email, cognome, nome, matricola, firma, dispositivo, impronta, idem) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .bind(nuovoIdV2(), lez.id, s.n, Date.now(), x.email, s.cognome, s.nome, s.matricola, firma, disp, imp, idem || null).run();
+    } catch (e) {
+      if (/UNIQUE/i.test(String(e && e.message))) throw new Errore('Hai già firmato questo contrappello.');
+      throw e;
+    }
+    try { await improntaV2(x, 'rifirme_reg', lez.id, s.n, imp, 'Contrappello', lez.nome); } catch (e) {}
+    return { nome: s.nome, n: s.n, email: x.email, cf: 1, v2: 1 };
+  }
+};
+/** I dati della pagina (come infoLezione del foglio), dal database. */
+async function infoPaginaV2(x, lez, esito, pass) {
+  const db = x.db, gl = x.c.glob || {}, st = x.c.stato, email = x.email;
+  const ce = emailCanonica(st, email), mt = matricolaDaEmail(st, email);
+  const s = mt ? await studenteV2(db, mt) : null;
+  const kt = 'TEMA_' + (await hashB64('MD5', ce, 16)), kn = 'NV_f_' + (await hashB64('SHA-256', ce, 16));
+  const [tema, nv, wa, rapp] = await Promise.all([propV2(db, kt), propV2(db, kn), propV2(db, 'WHATSAPP'), amministratoriV2(db)]);
+  const ora = Date.now(), r2 = roma(ora), nov = gl.novita || {};
+  let temaO = null; try { temaO = tema ? JSON.parse(tema) : null; } catch (e) {}
+  return {
+    nome: lez.nome, data: lez.data, aperta: lez.aperta, scaduta: lez.scaduta, linkMin: LINK_DURATA_MIN, gruppo: lez.gruppo, soloQr: !!lez.soloQr, qr: esito, pass: pass,
+    email: email, matricola: mt, admin: email === x.owner || rapp.indexOf(email) !== -1,
+    contatto: x.owner || gl.contatto, contatti: gl.contatti || [], whatsapp: wa,
+    ai: true, oggi: r2.data === lez.data, ora: r2.ora,
+    novita: { versione: nov.versione, ultima: nov.ultima, data: nov.data, visto: !!nov.ultima && nv === nov.ultima, conEmail: true, storia: nov.storia || [] },
+    altroGruppo: ((lez.gruppo === 'Pari' || lez.gruppo === 'Dispari') && s && s.gruppo !== lez.gruppo) ? s.gruppo : undefined,
+    altroAccount: '', omonimi: false, nomeMio: s ? (s.nome.split(' ')[0] || '') : '', tema: temaO
+  };
+}
+/** L'apertura del link (o del QR del contrappello): il «timbro» e i dati della pagina, tutto qui. */
+async function apriV2(x, a, arrivo) {
+  const l = /^[A-Za-z0-9_\-]{1,40}$/.test(String(a.l || '')) ? String(a.l) : '';
+  if (!l) throw new Errore('Questo link non è valido o la lezione è stata eliminata.');
+  if (a.t) throw new Errore('Il link personale non è ancora disponibile qui: apri il link normale della lezione o scrivi ai rappresentanti.');
+  const lez = await lezFirmaV2(x, l), q = String(a.q || '').slice(0, 40);
+  const fuori = (info, extra) => ({ l: l, q: q, cp: extra.cp || '', inv: '', pass: info.pass || '', qrEsito: info.qr || '', admin: info.admin ? '1' : '', home: (x.c.glob || {}).home || '',
+    pre: JSON.stringify(info), cf: x.origine, v2: 1, ms: { cf: Date.now() - arrivo } });
+  if (a.c) {
+    const n = /^[12]$/.test(String(a.c)) ? +a.c : 0;
+    const c = n ? (await cpListaV2(x.db, lez.id)).find(y => y.n === n) : null;
+    if (!c) throw new Errore('Contrappello non valido.');
+    const chiave = chiaveCp(lez.id, n);
+    let esito = '', pass = '';
+    if (q) {
+      esito = (await qrOk(x.c, chiave, q, arrivo)) ? 'ok' : 'falso';
+      if (esito === 'ok' && !cpApertoV2(c)) esito = 'cp_chiuso';
+      if (esito === 'ok') pass = await passCrea(x.c, chiave, x.email);
+      if (esito === 'falso') await registraV2(x.db, x.email, 'QR falso', 'codice QR non valido per ' + lez.nome);
+    } else esito = 'manca';
+    const info = await infoPaginaV2(x, lez, esito, pass);
+    info.cp = n; info.cpAperto = cpApertoV2(c);
+    const mia = await miaFirmaV2(x, lez.id);
+    if (mia) info.precompila = { nome: mia.nome, cognome: mia.cognome, matricola: mia.matricola };
+    info.cpFatto = !!(await giaFirmatoV2(x, 'rifirme_reg', lez.id, n, '-', '', ''));
+    return fuori(info, { cp: String(n) });
+  }
+  const info = await infoPaginaV2(x, lez, '', '');
+  const mia = await miaFirmaV2(x, lez.id);
+  if (mia) info.firmato = { uscita: mia.uscita, nome: mia.nome };
+  return fuori(info, {});
+}
+/** POST / dopo lo scambio: stessa forma delle risposte di sempre ({ok} / {err}), senza Google. */
+async function paginaV2(env, c, q, req, arrivo) {
+  await prepara2(env.DB);
+  const c2 = await confV2(env, c);
+  const tess = await tesseraV2(env, c2, q.t, q.d);
+  if (tess.err) return tess;
+  const x = { db: env.DB, c: c2, email: tess.email, owner: String((c2.glob && c2.glob.owner) || '').toLowerCase(), origine: new URL(req.url).origin };
+  let r;
+  try {
+    if (q.fn === 'apri') r = { ok: await apriV2(x, (q.a && typeof q.a === 'object' && !Array.isArray(q.a)) ? q.a : {}, arrivo) };
+    else {
+      const d = Object.assign({}, (Array.isArray(q.a) && q.a[0] && typeof q.a[0] === 'object') ? q.a[0] : {});
+      const f = Object.prototype.hasOwnProperty.call(FIRMA_V2, q.fn) ? FIRMA_V2[q.fn] : null;
+      if (!f) return { err: 'Funzione non disponibile.', codice: 'V2_MANCA' };
+      r = { ok: await f(x, d, arrivo) };
+    }
+  } catch (e) {
+    if (e instanceof Errore) return { err: e.message, codice: e.codice };
+    throw e;
+  }
+  if (tess.nuova) r.nt = tess.nuova;
+  return r;
+}
+/** «Accedi con Google» dopo lo scambio: generazione e elenchi dal database. */
+async function accediFirmaV2(env, c, email, dev) {
+  const c2 = await confV2(env, c);
+  const mat = matricolaDaEmail(c2.stato, email);
+  if (!mat) return { err: 'L\'indirizzo ' + email + ' non contiene la matricola, quindi non so chi sei: scrivi ai rappresentanti.' };
+  if (!(await studenteV2(env.DB, mat))) return { err: 'La matricola ' + mat + ' non è negli elenchi di questa classe: scrivi ai rappresentanti.', codice: 'ELENCO' };
+  return { ok: { t: await tesseraCrea(c2, email, dev), p: await passCreaAcc(c2, email), email: email } };
+}
 async function mioGruppoV2(db, c, email) {
   const m = matricolaDaEmail(c.stato || {}, email);
   if (!m) return '';
@@ -1789,4 +2124,4 @@ export default {
     }
   }
 };
-export { PROF_V2, toltoV2, trovaPersonaV2, emailProfOk, emailDelDocente, genTessereV2, tesseraRevocataV2, stessaLezione, romaMs, luned, upMappa, lezioneDaCalendarioV2, AREA_V2, areaV2, passAccEmail, eliminaLezioneV2, lezDaRiga, accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
+export { passCrea, FIRMA_V2, paginaV2, confV2, PROF_V2, toltoV2, trovaPersonaV2, emailProfOk, emailDelDocente, genTessereV2, tesseraRevocataV2, stessaLezione, romaMs, luned, upMappa, lezioneDaCalendarioV2, AREA_V2, areaV2, passAccEmail, eliminaLezioneV2, lezDaRiga, accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
