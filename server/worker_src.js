@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf25';
+const VERSIONE = 'cf26';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -690,6 +690,8 @@ async function propSalvaV2(db, k, v) {
   else await db.prepare('INSERT INTO proprieta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').bind(k, String(v)).run();
 }
 async function cpListaV2(db, id) { try { return JSON.parse(await propV2(db, 'CP_' + id) || '[]'); } catch (e) { return []; } }
+/** cf26: la stessa lista per la pagina degli studenti, tenuta 2 secondi in memoria (il professore la legge sempre fresca). */
+async function cpListaFirmaV2(db, id) { return JSON.parse(JSON.stringify(await veloce('cp|' + id, 2000, () => cpListaV2(db, id)))); }
 function limiteRiapertura(lez) { const base = lez.creata ? lez.creata + LINK_DURATA_MIN * 60000 : (lez.fino || Date.now()); return base + RIAPERTURA_MIN * 60000; }
 function puoRiaprire(lez, cp) { return lez.aperta || (lez.riaperture < RIAPERTURE_MAX && Date.now() < limiteRiapertura(lez) && !cp.length); }
 function serveProf(lez) { return !lez.soloQr && !lez.prof && lez.creata >= PROF_OBBLIGATORIO_DA; }
@@ -1820,7 +1822,7 @@ async function miaFirmaV2(x, lezId) {
 async function cpDiV2(x, lez, n) {
   n = /^[12]$/.test(String(n)) ? +n : 0;
   if (!n) throw new Errore('Contrappello non valido.');
-  const c = (await cpListaV2(x.db, lez.id)).find(y => y.n === n);
+  const c = (await cpListaFirmaV2(x.db, lez.id)).find(y => y.n === n);
   if (!c) throw new Errore('Contrappello non valido.');
   return c;
 }
@@ -1907,7 +1909,7 @@ const FIRMA_V2 = {
     const idem = idemV2(d.idem);
     const lez = await lezFirmaV2(x, d.l);
     if (idem) {
-      const c0 = (await cpListaV2(x.db, lez.id)).find(y => y.n === +d.cp);
+      const c0 = (await cpListaFirmaV2(x.db, lez.id)).find(y => y.n === +d.cp);
       if (c0) { const g = await giaFirmatoV2(x, 'rifirme_reg', lez.id, c0.n, '-', '', idem); if (g && g.stessa) return { nome: '', n: c0.n, email: x.email, cf: 1, v2: 1 }; }
     }
     limitaMem('cpfirma', x.email, 10, 600);
@@ -1956,7 +1958,7 @@ async function apriV2(x, a, arrivo) {
     pre: JSON.stringify(info), cf: x.origine, v2: 1, ms: { cf: Date.now() - arrivo } });
   if (a.c) {
     const n = /^[12]$/.test(String(a.c)) ? +a.c : 0;
-    const c = n ? (await cpListaV2(x.db, lez.id)).find(y => y.n === n) : null;
+    const c = n ? (await cpListaFirmaV2(x.db, lez.id)).find(y => y.n === n) : null;
     if (!c) throw new Errore('Contrappello non valido.');
     const chiave = chiaveCp(lez.id, n);
     let esito = '', pass = '';
