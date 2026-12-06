@@ -1,0 +1,11 @@
+--- /home/claude/v158/Codice.gs	2026-12-06 01:32:01.918542825 +0100
++++ /home/claude/v159/Codice.gs	2026-12-06 10:00:51.594958090 +0100
+@@ -812,7 +812,7 @@
+ 
+ /* PAGINA UNICA su GitHub: serve TUTTI i fogli. Ogni foglio mette il proprio indirizzo nei link che crea (?f=…),
+  * quindi chi incolla questo codice in un foglio nuovo e lo pubblica ha già la firma veloce, senza toccare GitHub. */
+-const PAGINA_UNICA = 'https://script-firme.portesiandrea.workers.dev/';   // 5/12: le pagine stanno su Cloudflare (prima GitHub)
++const PAGINA_UNICA = 'https://script-firme.firme-medicina-unifg.workers.dev/';   // 6/12 (v159): indirizzo senza nome personale (prima portesiandrea)
+ const PAGINA_GITHUB_VECCHIA = 'https://firme-medicina-unifg.github.io/Foglio-firme/';
+ function configVeloce_() {
+   const pulisci = u => { u = String(u || '').trim(); return /^https:\/\/[^\s"'<>]+$/i.test(u) ? u : ''; };
