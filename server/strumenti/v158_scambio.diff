@@ -1,0 +1,127 @@
+--- /home/claude/v157/Codice.gs	2026-12-06 01:22:27.922970544 +0100
++++ /home/claude/v158/Codice.gs	2026-12-06 01:32:01.918542825 +0100
+@@ -205,6 +205,7 @@
+   const arrivo = Date.now();   // momento esatto in cui il telefono ha aperto il link del QR
+   FIRME_MEMO_ON_ = true;       // aprire una pagina legge soltanto: se il registro serve più volte, una lettura basta
+   const p = (e && e.parameter) || {};
++  if (scambioFatto_()) return versoCloudflare_(p);   // 6/12 (v158): dopo lo scambio tutto sta su Cloudflare
+   // entrato con il codice via email: il biglietto (usa-e-getta) dice chi sei al posto dell'account Google del browser
+   let pacc = '';
+   if (p.pb) { const bg = bigliettoUsa_(p.pb); if (bg) { TESSERA_EMAIL_ = bg.e; SESSIONE_MEMO_ = null; pacc = bg.p; } }
+@@ -1359,6 +1360,7 @@
+   let req = null;
+   try { req = JSON.parse((e && e.postData && e.postData.contents) || ''); } catch (x) {}
+   if (!req || typeof req !== 'object' || typeof req.fn !== 'string') return out({ err: 'Richiesta non valida.' });
++  if (scambioFatto_()) return out({ err: 'Il sito si è aggiornato: ricarica la pagina e riprova.', codice: 'SPOSTATO' });   // 6/12 (v158): dopo lo scambio
+   const c = configVeloce_();
+   if (!c.api) return out({ err: 'La firma veloce non è attiva su questo sito.', codice: 'SPENTA' });
+   if (typeof req.p === 'string' && req.p) {   // area riservata / area professore su GitHub: chi sei = lasciapassare
+@@ -6666,6 +6668,7 @@
+   cache.put('cf_posta', '1', 120);
+   try {
+     const r = cfChiama_({ op: 'posta', max: 10, rimaste: emailRimaste_() });   // 6/12 (cf21): l'area riservata su Cloudflare mostra le email rimaste oggi
++    segnaScambio_(r.v2);   // 6/12 (v158): Cloudflare dice se lo scambio è fatto
+     const lista = r.posta || [];
+     if (!lista.length) return 'niente posta';
+     const ok = [], ko = [];
+@@ -6708,6 +6711,7 @@
+ function cfSincronizza_() {
+   if (!cfUrl_() || !propSola_('CF_CHIAVE')) return 'Cloudflare non collegato';
+   try { postinoGiro_(); } catch (e) { console.log('postino: ' + (e && e.message)); }
++  if (scambioFatto_()) return 'dopo lo scambio: il foglio fa solo il postino';   // 6/12 (v158): niente stato, pulizia, annullate
+   const ora = new Date(), h = +Utilities.formatDate(ora, TZ, 'H');
+   if ((h < 7 || h >= 21) && ora.getMinutes() % 10) return 'di notte ogni 10 minuti';
+   const cache = CacheService.getScriptCache();
+@@ -6755,6 +6759,30 @@
+  *  Si lancia (solo il proprietario) dall'area riservata: migraVersoCloudflare(). Ogni scheda viene RIMPIAZZATA per intero
+  *  (prima parte con «pieno»), a pezzi di ~600 KB. Non cambia niente nel foglio. Si rifà uguale al momento dello scambio.
+  * ========================================================= */
++/** 6/12 (v158): LO SCAMBIO. Quando su Cloudflare è acceso «v2» (lo dice al postino) il foglio fa solo il postino: chi apre
++ *  ancora un link di Google viene mandato alla pagina su Cloudflare, le richieste delle pagine vecchie chiedono di ricaricare. */
++function scambioFatto_() { try { return PropertiesService.getScriptProperties().getProperty('CF_SCAMBIO') === '1'; } catch (e) { return false; } }
++function segnaScambio_(v2) {
++  if (v2 !== true && v2 !== false) return;
++  const ora = scambioFatto_();
++  if (v2 && !ora) { PropertiesService.getScriptProperties().setProperty('CF_SCAMBIO', '1'); registra_('Scambio fatto', 'da ora il sito sta tutto su Cloudflare: il foglio fa solo il postino delle email'); }
++  if (!v2 && ora) { PropertiesService.getScriptProperties().deleteProperty('CF_SCAMBIO'); registra_('Scambio annullato', 'il foglio torna a lavorare come prima'); }
++}
++function versoCloudflare_(p) {
++  let fq = '';
++  try { const b = baseFirma_(), i = b.indexOf('?'); fq = i >= 0 ? b.slice(i + 1) : ''; } catch (e) {}
++  const qs = o => Object.keys(o).filter(k => o[k]).map(k => k + '=' + encodeURIComponent(o[k])).join('&');
++  let via = 'riservata/', extra = {};
++  if (p.qr) { via = 'professore/'; extra = { l: String(p.qr).slice(0, 40) }; }
++  else if (p.gh === 'p') { via = 'professore/'; extra = { l: String(p.l || '').slice(0, 40) }; }
++  else if (p.l) { via = ''; extra = { l: String(p.l).slice(0, 40), q: String(p.q || '').slice(0, 40), c: /^[12]$/.test(String(p.c || '')) ? String(p.c) : '', t: String(p.t || '').slice(0, 80) }; }
++  const u = PAGINA_UNICA + via + '?' + [fq, qs(extra)].filter(Boolean).join('&');
++  const h = u.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
++  return HtmlService.createHtmlOutput('<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
++    + '<div style="font:17px/1.5 system-ui,sans-serif;text-align:center;margin:48px 20px">Script si è spostato.<br><br><a target="_top" href="' + h + '" style="display:inline-block;padding:14px 22px;border-radius:12px;background:#1d3a8a;color:#fff;font-weight:700;text-decoration:none">Apri la pagina nuova</a></div>'
++    + '<script>try{window.top.location.href=' + JSON.stringify(u).replace(/</g, '\\u003c') + ';}catch(e){}</script>')
++    .setTitle('Script').addMetaTag('viewport', 'width=device-width, initial-scale=1');
++}
+ function migraVersoCloudflare() {
+   const me = utente_();
+   if (!me.proprietario) { registra_('Accesso negato', 'copia verso Cloudflare chiamata da ' + (me.email || '?')); throw new Error('Solo il proprietario.'); }
+@@ -6781,6 +6809,21 @@
+   out.sicurezza = tutte(d.sic).map(r => [ms(r[0]), tx(r[1]), tx(r[2]), tx(r[3])]);
+   try { out.impara = tutte(foglioImpara_()).filter(r => r[0]).map(r => [tx(r[0]), ms(r[1]), tx(r[2]), tx(r[3]), tx(r[4]), tx(r[5])]); } catch (e) { out.impara = []; }
+   out.proprieta = Object.keys(pr).map(k => [k, String(pr[k])]);
++  // 6/12 (v158): le proprietà che sul Worker hanno un altro nome. Logo dei PDF intero (qui sta a pezzi); revoche delle tessere
++  // per email canonica (qui la chiave è un codice segreto, quindi si prova con le email di chi ha firmato o chiesto)
++  try { const logo = logoPdf_(); if (logo) out.proprieta.push(['LOGO_PDF', logo]); } catch (e) {}
++  const revoche = {};
++  out.registro.map(r => r[3]).concat(out.rifirme_reg.map(r => r[4]), out.richieste.map(r => r[3]), out.feedback.map(r => r[3]))
++    .forEach(em => {
++      em = String(em || '').trim().toLowerCase();
++      if (!DOMINIO.test(em) || revoche['x' + em]) return;
++      revoche['x' + em] = 1;
++      const v = String(pr[chiaveTessera_(em)] || '');
++      if (!/^R\|/.test(v)) return;
++      const k = 'REVOCA_' + emailCanonica_(em);
++      if (!revoche[k] || Number(v.split('|')[1]) > Number(revoche[k].split('|')[1])) revoche[k] = v;
++    });
++  Object.keys(revoche).filter(k => k.indexOf('REVOCA_') === 0).forEach(k => out.proprieta.push([k, revoche[k]]));
+   const fatto = {};
+   Object.keys(out).forEach(tab => {
+     const righe = out[tab]; let i = 0, primo = true, parti = 0;
+@@ -16429,7 +16472,7 @@
+   /* 3) le richieste vanno all'indirizzo delle firme (secondo deployment): niente login Google, solo la tessera */
+   var CERTO = /CODA_PIENA|simultane|too many simultaneous|Service invoked too many times|troppe invocazioni|invocazioni simultanee/i;
+   function post(fn, a){
+-    return fetch(CFG.api, { method: "POST", body: JSON.stringify({ fn: fn, a: a, t: ls(KT), d: DEV }),
++    return fetch(CFG.v2 ? location.origin : CFG.api, { method: "POST", body: JSON.stringify({ fn: fn, a: a, t: ls(KT), d: DEV }),   // CFG.v2: dopo lo scambio tutto su Cloudflare
+         headers: { "Content-Type": "text/plain;charset=utf-8" }, credentials: "omit", redirect: "follow", cache: "no-store" })
+       .then(function(r){
+         return r.text().then(function(t){
+@@ -16481,7 +16524,7 @@
+       if(typeof k !== "string") return undefined;
+       return function(){
+         var args = [].slice.call(arguments);
+-        var pr = (k === "infoLezione" && W.__svInfo && W.__svInfo(args)) || ((k === "invia" || k === "verificaStudente" || k === "inviaContrappello") && CF ? postCF(k, args) : post(k, args));
++        var pr = (k === "infoLezione" && W.__svInfo && W.__svInfo(args)) || ((k === "invia" || k === "verificaStudente" || k === "inviaContrappello") && CF && !CFG.v2 ? postCF(k, args) : post(k, args));
+         pr.then(function(x){ if(s) s(x); }, function(e){ if(e.codice === "TESSERA" || e.codice === "DISPOSITIVO") avvisoTessera(e.message); if(f) f(e); });
+       };
+     } });
+@@ -16524,10 +16567,10 @@
+   }
+   var APRI = new Promise(function(ok, ko){
+     function prova(){
+-      (CF && !A.t ? postCF("apri", A) : post("apri", A)).then(ok, function(e){
++      (CF && !A.t && !CFG.v2 ? postCF("apri", A) : post("apri", A)).then(ok, function(e){
+         var s = String(e.message || ""), certo = CERTO.test(s), rete = !certo && /NetworkError/.test(s);
+         if(e.codice === "SPENTA" || e.codice === "CLASSICA"){ location.replace(CLASSICO); return; }   // firma classica accesa nelle impostazioni
+-        if(rete && !ls(KOK) && giri >= 2){ location.replace(CLASSICO); return; }   // il foglio non ha mai risposto da qui: link classico
++        if(rete && !ls(KOK) && giri >= 2 && !CFG.v2){ location.replace(CLASSICO); return; }   // il foglio non ha mai risposto da qui: link classico
+         if((certo || rete) && Date.now() - tPost < 120000){ giri++; setTimeout(prova, Math.min(2500, 250 * Math.pow(1.5, giri)) * (0.6 + Math.random() * 0.8)); return; }
+         ko(e);
+       });
+@@ -16660,7 +16703,7 @@
+   var CERTO = /CODA_PIENA|simultane|too many simultaneous|Service invoked too many times|troppe invocazioni|invocazioni simultanee/i;
+   var uscito = false;
+   function post(fn, a){
+-    return fetch(CFG.api, { method: "POST", body: JSON.stringify({ fn: fn, a: a, p: ls(KP) }),
++    return fetch(CFG.v2 ? location.origin + "/v2" : CFG.api, { method: "POST", body: JSON.stringify({ fn: fn, a: a, p: ls(KP) }),   // CFG.v2: dopo lo scambio tutto su Cloudflare
+         headers: { "Content-Type": "text/plain;charset=utf-8" }, credentials: "omit", redirect: "follow", cache: "no-store" })
+       .then(function(r){
+         return r.text().then(function(t){

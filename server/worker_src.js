@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf21';
+const VERSIONE = 'cf22';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -131,7 +131,7 @@ async function postaDaMandare(env, max) {
   await prepara2(env.DB);
   // in coda, al massimo POSTA_TENTATIVI; dopo un errore si riprova al giro dopo (il foglio gira ogni minuto)
   const r = await env.DB.prepare('SELECT id, a, oggetto, html, allegati, tentativi, rispondi, ccn, nome FROM posta WHERE stato = 0 ORDER BY creata LIMIT ?').bind(Math.max(1, Math.min(20, +max || 10))).all();
-  return { ok: true, posta: r.results || [] };
+  return { ok: true, posta: r.results || [], v2: await modoV2(env.DB).catch(() => false) };   // cf22: il foglio sa se lo scambio è fatto
 }
 async function postaFatto(env, q) {
   await prepara2(env.DB);
@@ -1795,6 +1795,7 @@ const FIRMA_V2 = {
     await incognitoV2(x, d, lez, d.cp ? 'Contrappello' : 'Firma');
     if (d.cp) return verificaCpV2(x, lez, d);
     lezApertaV2(lez);
+    await richiediQrV2(x, lez, d.pass);
     const matricola = alias(x.c.stato, d.matricola);
     await nonToltoV2(x, lez, matricola);
     const s = await controllaStudenteV2(x, x.email, d.nome, d.cognome, matricola, lez.gruppo);
@@ -1811,6 +1812,7 @@ const FIRMA_V2 = {
     }
     await limitaV2(x.db, 'firma', x.email, 10, 600);
     lezApertaV2(lez);
+    await richiediQrV2(x, lez, d.pass);   // cf22: lezione «solo QR» (come richiediQr_ del foglio)
     const matricola = alias(x.c.stato, d.matricola);
     if (!/^[A-Z0-9]{3,20}$/.test(matricola)) throw new Errore('Matricola non valida: solo cifre e lettere.');
     await nonToltoV2(x, lez, matricola);
@@ -1917,7 +1919,13 @@ async function apriV2(x, a, arrivo) {
     const r = fuori(info, {}); r.inv = String(a.t).slice(0, 80); r.pass = v.pass; r.qrEsito = v.esito;
     return r;
   }
-  const info = await infoPaginaV2(x, lez, '', '');
+  let esito = '', pass = '';
+  if (lez.soloQr) {   // cf22: lezione «solo QR» (come infoLezione del foglio): il codice del QR si controlla all'apertura
+    esito = q ? ((await qrOk(x.c, lez.id, q, arrivo)) ? 'ok' : 'falso') : 'manca';
+    if (esito === 'ok') pass = await passCrea(x.c, lez.id, x.email);
+    if (esito === 'falso') await registraV2(x.db, x.email, 'QR falso', 'codice QR non valido per ' + lez.nome);
+  }
+  const info = await infoPaginaV2(x, lez, esito, pass);
   const mia = await miaFirmaV2(x, lez.id);
   if (mia) info.firmato = { uscita: mia.uscita, nome: mia.nome };
   return fuori(info, {});
@@ -3704,6 +3712,36 @@ PROF_V2.chiediJarvisProf = async function (x, id, messaggi) {
   if (r.ok) return { ok: true, testo: String(r.testo).slice(0, 5000), modello: r.modello, eventi: ctx.eventi };
   return { ok: false, motivo: r.motivo };
 };
+/** Come richiediQr_ del foglio: nelle lezioni «solo QR» si firma solo con il pass avuto inquadrando il QR in aula. */
+async function richiediQrV2(x, lez, pass) {
+  if (!lez.soloQr || (await passValido(x.c, lez.id, x.email, pass))) return;
+  await registraV2(x.db, x.email, 'Firma senza QR', 'tentativo di firmare ' + lez.nome + ' senza aver inquadrato il QR in aula');
+  throw new Errore('Per questa lezione si firma solo inquadrando il QR proiettato in aula. Inquadralo di nuovo con la fotocamera.');
+}
+/* --- cf22: lo scambio. Le pagine (area riservata, area professore, pagina firme) parlano solo con Cloudflare quando
+ *     conf v2 = '1': la pagina lo sa da CFG.v2, messo qui quando la si serve. --- */
+Object.assign(FIRMA_V2, {
+  /** Come infoLezione del foglio: la pagina la chiede se non ha già i dati dell'apertura (o per rinfrescarli). */
+  async infoLezione(x, d, arrivo, args) {
+    const id = String(args[0] || ''), q = String(args[1] || '').slice(0, 40), prec = String(args[2] || ''), cp = /^[12]$/.test(String(args[3] || '')) ? String(args[3]) : '';
+    const lez = await lezFirmaV2(x, id);
+    const chiave = cp ? chiaveCp(lez.id, cp) : lez.id;
+    const gia = (lez.soloQr || cp) && prec && (await passValido(x.c, chiave, x.email, prec));
+    const r = await apriV2(x, { l: id, q: gia ? '' : q, c: cp }, arrivo);
+    const info = JSON.parse(r.pre);
+    if (gia) { info.qr = 'ok'; info.pass = prec; }
+    return info;
+  }
+});
+Object.assign(AREA_V2, {
+  /** Come apriAdmin_ del foglio: i dati per montare la pagina dell'area riservata. */
+  async apriAdmin(x) {
+    const nov = (x.c.glob || {}).novita || {};
+    return { url: x.origine + '/riservata/?f=' + ID_FOGLIO, versione: nov.versione || VERSIONE, versioneData: nov.data || '', pre: '', vecchi: '',
+      logo: await logoV2(x.db), pacc: '', io: x.email, gh: x.origine + '/riservata/?f=' + ID_FOGLIO + '&esci=1' };
+  }
+});
+/** La pagina sa se lo scambio è fatto (CFG.v2): allora manda tutto qui e non passa più da Google. */
 async function mioGruppoV2(db, c, email) {
   const m = matricolaDaEmail(c.stato || {}, email);
   if (!m) return '';
@@ -3774,13 +3812,14 @@ async function areaV2(req, env) {
 }
 
 /* ---------------- le pagine ---------------- */
-function servi(url) {
+function servi(url, v2) {
   let k = url.pathname;
   if (k === '/index.html') k = '/';
   if (k === '/riservata' || k === '/professore') return Response.redirect(url.origin + k + '/' + url.search, 301);
   if (k === '/privacy') k = '/privacy/';
-  const html = PAGINE[k];
+  let html = PAGINE[k];
   if (!html) return null;
+  if (v2 && k !== '/privacy/') html = html.replace('var CFG={', 'var CFG={"v2":1,');   // cf22: dopo lo scambio la pagina parla solo con Cloudflare
   return new Response(html, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer', 'Cross-Origin-Opener-Policy': 'same-origin-allow-popups', 'X-Robots-Tag': 'noindex, nofollow' } });
 }
@@ -3879,7 +3918,7 @@ export default {
       if (url.pathname === '/' && req.method === 'POST') return risposta(await pagina(req, env));
       if (url.pathname === '/accedi' && req.method === 'POST') return risposta(await accedi(req, env));
       if (url.pathname === '/v2' && req.method === 'POST') return risposta(await areaV2(req, env));
-      if (req.method === 'GET' || req.method === 'HEAD') { const r = servi(url); if (r) return r; }
+      if (req.method === 'GET' || req.method === 'HEAD') { const r = servi(url, /^\/(index\.html|riservata\/?|professore\/?)?$/.test(url.pathname) ? await modoV2(env.DB).catch(() => false) : false); if (r) return r; }
       if (url.pathname === '/salute') { let md5 = false; try { md5 = (await hashB64('MD5', 'a', 16)) === 'DMF1ucDxtqgxw5ni'; } catch (e) {} return risposta({ ok: true, versione: VERSIONE, md5: md5 }); }
       return risposta({ err: 'Non trovato.' }, 404);
     } catch (e) {

@@ -66,7 +66,7 @@ r = await area('jarvisAdminStrumento', ['apri_pagina', { url: 'https://evil.exam
 r = await area('jarvisAdminStrumento', ['cerca_wikipedia', { query: 'unifg' }, 's', []]); v(JSON.parse(r.ok.ris).riassunto_primo_risultato.indexOf('Foggia') > 0, 'wikipedia');
 r = await area('jarvisAdminStrumento', ['ricorda', { cosa: 'Il ricevimento della segreteria è il lunedì.' }, 's', ['che tempo fa']]); v(/esplicitamente/.test(JSON.parse(r.ok.ris).errore), 'ricorda solo su richiesta');
 r = await area('jarvisAdminStrumento', ['ricorda', { cosa: 'Il ricevimento della segreteria è il lunedì.' }, 's', ['ricorda che il ricevimento della segreteria è il lunedì']]); v(JSON.parse(r.ok.ris).fatto, 'ricordato');
-r = await area('jarvisAdminStrumento', ['stato_sito', {}, 's', []]); v(/cf21/.test(JSON.parse(r.ok.ris).versione), r.ok.ris.slice(0, 120));
+r = await area('jarvisAdminStrumento', ['stato_sito', {}, 's', []]); v(/server cf\d+/.test(JSON.parse(r.ok.ris).versione), r.ok.ris.slice(0, 120));
 // riserva dell'area
 copione = ['<<STRUMENTO>>{"nome":"elenco_lezioni","args":{}}', b => /Anatomia/.test(b.messages[b.messages.length - 1].content) ? 'C\'è Anatomia.' : 'no'];
 r = await area('chiediJarvisAdmin', [[{ r: 'user', t: 'che lezioni ci sono?' }]]); v(r.ok && r.ok.ok && r.ok.testo === 'C\'è Anatomia.', JSON.stringify(r));

@@ -4,15 +4,16 @@ const W = await import('/tmp/w_test.mjs');
 const env = { DB: d1() };
 const src = fs.readFileSync(process.argv[2] || 'Codice.gs', 'utf8');
 const pezzo = (inizio) => { const i = src.indexOf(inizio); let j = src.indexOf('\n}\n', i); return src.slice(i, j + 3); };
-const codice = [pezzo('function mailJarvis_('), pezzo('function emailRimaste_('), src.match(/const POSTA_DOMINIO_ = .*\n/)[0], pezzo('function postinoGiro_('), pezzo('function provaPostino(')].join('\n');
+const codice = [pezzo('function mailJarvis_('), pezzo('function emailRimaste_('), src.match(/const POSTA_DOMINIO_ = .*\n/)[0], pezzo('function postinoGiro_('), pezzo('function provaPostino('), pezzo('function scambioFatto_(')].join('\n');
 const mandate = []; let quota = 100, rompi = 0;
-const cacheM = {};
+const cacheM = {}, propM = {};
 const ctx = {
   console, JSON, String, Date,
   confermeInPausa_: () => false,
   MailApp: { sendEmail(o) { if (rompi > 0) { rompi--; throw new Error('Servizio non disponibile'); } mandate.push(o); quota--; }, getRemainingDailyQuota: () => quota },
   Utilities: { newBlob: (b, t, n) => ({ b, t, n }), base64Decode: b => Buffer.from(b, 'base64') },
   CacheService: { getScriptCache: () => ({ get: k => cacheM[k] || null, put: (k, v) => { cacheM[k] = v; }, remove: k => { delete cacheM[k]; } }) },
+  PropertiesService: { getScriptProperties: () => ({ getProperty: k => propM[k] || null, setProperty: (k, v) => { propM[k] = v; }, deleteProperty: k => { delete propM[k]; } }) },
   cfUrl_: () => 'https://x', propSola_: () => 'k',
   utente_: () => ({ email: 'andrea.portesi.000000@unifg.it', proprietario: true }), registra_: () => {},
   cfChiama_: async () => { throw new Error('sync'); }
@@ -62,4 +63,11 @@ r = await giro(); v(/non spedite 1/.test(r), 'ccn fuori dominio ' + r);
 await env.DB.prepare("DELETE FROM posta WHERE id = 'my'").run();
 quota = 1; await W.accoda(env, { a: 'a@unifg.it', oggetto: 'C', html: 'x', ccn: 'b@unifg.it' });
 r = await giro(); v(r === 'spedite 0', 'quota conta anche la copia ' + r); quota = 50;
+// v158: lo scambio (il Worker dice v2 al postino)
+v(!propM.CF_SCAMBIO && !ctx.scambioFatto_(), 'prima dello scambio');
+await env.DB.prepare('CREATE TABLE IF NOT EXISTS conf (k TEXT PRIMARY KEY, v TEXT)').run();
+await env.DB.prepare("INSERT OR REPLACE INTO conf (k, v) VALUES ('v2', '1')").run();
+delete cacheM.cf_posta; await giro(); v(propM.CF_SCAMBIO === '1' && ctx.scambioFatto_(), 'scambio segnato');
+await env.DB.prepare("INSERT OR REPLACE INTO conf (k, v) VALUES ('v2', '')").run();
+delete cacheM.cf_posta; await giro(); v(!propM.CF_SCAMBIO, 'scambio tolto');
 console.log(ok + '/' + (ok + no));
