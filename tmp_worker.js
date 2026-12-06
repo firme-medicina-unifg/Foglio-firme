@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf23';
+const VERSIONE = 'cf24';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -36,7 +36,7 @@ function aGoogle(perche) { return { err: 'Passo a Google', codice: 'CF_GOOGLE', 
 let PRONTO = false;
 /* cf23: la preparazione del database (CREATE/ALTER) sono scritture: sotto carico ogni server nuovo che Cloudflare accende
  * la rifaceva e intasava il database. Ora si fa una volta sola: poi basta una lettura del segno «schema». */
-const SCHEMA_VER = 'cf23';
+const SCHEMA_VER = 'cf24';   // cambiarlo quando si aggiungono tabelle, colonne o indici
 async function schemaPronto(db) {
   if (PRONTO && PRONTO2) return true;
   try { const r = await db.prepare("SELECT v FROM conf WHERE k = 'schema'").first(); if (r && r.v === SCHEMA_VER) { PRONTO = true; PRONTO2 = true; return true; } } catch (e) {}
@@ -74,6 +74,10 @@ async function prepara2(db) {
   // cf14: colonne nuove della posta (la tabella c'è già sul server): ALTER una volta sola, poi l'errore «duplicate column» si ignora
   for (const col of ['rispondi', 'ccn', 'nome']) { try { await db.prepare('ALTER TABLE posta ADD COLUMN ' + col + ' TEXT').run(); } catch (e) {} }
   for (const t of ['registro', 'rifirme_reg']) { try { await db.prepare('ALTER TABLE ' + t + ' ADD COLUMN idem TEXT').run(); } catch (e) {} }   // cf16: la stessa firma rimandata
+  // cf24: indici per cercare SOLO le righe di una persona (prima si rileggevano tutte le firme della lezione a ogni passo:
+  // con 250 persone insieme il database andava in sovraccarico)
+  await db.batch(['email', 'dispositivo', 'idem'].map(c => db.prepare('CREATE INDEX IF NOT EXISTS registro_lez_' + c + ' ON registro (lez, ' + c + ')'))
+    .concat(['email', 'dispositivo', 'idem'].map(c => db.prepare('CREATE INDEX IF NOT EXISTS rifirme_reg_lez_' + c + ' ON rifirme_reg (lez, n, ' + c + ')'))));
   PRONTO2 = true;
   await segnaSchema(db);
 }
@@ -1718,9 +1722,26 @@ async function incognitoV2(x, d, lez, cosa) {
 }
 async function nonToltoV2(x, lez, matricola) { if (await toltoV2(x.db, x.c, lez.id, matricola, x.email)) throw new Errore(MSG_TOLTO); }
 /** Ha già firmato? '' | 'email' | 'matricola' | 'dispositivo' | {stessa: true} (la stessa firma rimandata). */
+/** cf24: le email con cui questa persona può aver firmato (la sua, la canonica e quelle con una matricola vecchia collegata). */
+function emailDellaPersona(st, email) {
+  const e = String(email || '').trim().toLowerCase(), ce = emailCanonica(st, e), mt = matricolaDaEmail(st, e), out = [e, ce];
+  if (mt) for (const k in ((st && st.alias) || {})) if (String(st.alias[k]).toUpperCase() === mt) out.push(e.replace(/([._])(\d{4,8})@/, (z, sep) => sep + k + '@'));
+  return Array.from(new Set(out.filter(Boolean))).slice(0, 20);
+}
+/** cf24: solo le righe della lezione che riguardano questa persona, questa matricola, questo telefono o questo invio (con gli indici). */
+async function righePersonaV2(x, tab, cols, lezId, n, matricola, disp, idem) {
+  const em = emailDellaPersona(x.c.stato, x.email), w = 'lez = ?' + (n ? ' AND n = ' + (+n) : '');
+  // INDEXED BY: senza statistiche SQLite può scegliere l'indice sbagliato e rileggere tutta la lezione
+  const da = c => ' FROM ' + tab + ' INDEXED BY ' + (c === 'matricola' ? (tab === 'registro' ? 'registro_lez_mat' : 'rifirme_reg_lez_n_mat') : tab + '_lez_' + c) + ' WHERE ' + w;
+  const parti = ['SELECT ' + cols + da('email') + ' AND email IN (' + em.map(() => '?').join(',') + ')'], par = [lezId].concat(em);
+  if (matricola) { parti.push('SELECT ' + cols + da('matricola') + ' AND matricola = ?'); par.push(lezId, matricola); }
+  if (disp) { parti.push('SELECT ' + cols + da('dispositivo') + ' AND dispositivo = ?'); par.push(lezId, disp); }
+  if (idem) { parti.push('SELECT ' + cols + da('idem') + ' AND idem = ?'); par.push(lezId, idem); }
+  return ((await x.db.prepare(parti.join(' UNION ')).bind(...par).all()).results || []);
+}
 async function giaFirmatoV2(x, tab, lezId, n, matricola, disp, idem) {
   const st = x.c.stato, ce = emailCanonica(st, x.email);
-  const r = ((await x.db.prepare('SELECT email, matricola, dispositivo, idem FROM ' + tab + ' WHERE lez = ?' + (n ? ' AND n = ' + (+n) : '')).bind(lezId).all()).results || []);
+  const r = await righePersonaV2(x, tab, 'email, matricola, dispositivo, idem', lezId, n, matricola && matricola !== '-' ? matricola : '', disp, idem);
   const mia = r.find(y => y.email && emailCanonica(st, y.email) === ce);
   if (mia && idem && mia.idem === idem) return { stessa: true };
   if (mia) return 'email';
@@ -1766,7 +1787,7 @@ async function erroreGiaV2(x, chi, matricola, lez, cp) {
 /** La firma «normale» di questa persona per la lezione: {matricola, uscita} o null. */
 async function miaFirmaV2(x, lezId) {
   const st = x.c.stato, ce = emailCanonica(st, x.email), mt = matricolaDaEmail(st, x.email);
-  const r = ((await x.db.prepare('SELECT email, matricola, uscita, cognome, nome FROM registro WHERE lez = ?').bind(lezId).all()).results || [])
+  const r = (await righePersonaV2(x, 'registro', 'email, matricola, uscita, cognome, nome', lezId, 0, mt, '', ''))
     .find(y => (y.email && emailCanonica(st, y.email) === ce) || (mt && String(y.matricola).toUpperCase() === mt));
   return r ? { matricola: String(r.matricola).toUpperCase(), uscita: r.uscita || '', nome: maiuscole(r.nome), cognome: maiuscole(r.cognome) } : null;
 }
@@ -2189,7 +2210,7 @@ Object.assign(FIRMA_V2, {
     const lez = await trovaLezioneV2(db, d.l);
     if (oggiRoma() !== lez.data) throw new Errore('L\'orario di uscita si può cambiare solo il giorno della lezione. Per correzioni scrivi ai rappresentanti.');
     const st = x.c.stato, ce = emailCanonica(st, x.email), mt = matricolaDaEmail(st, x.email);
-    const f = ((await db.prepare('SELECT id, email, matricola, uscita, nome, cognome FROM registro WHERE lez = ?').bind(lez.id).all()).results || [])
+    const f = (await righePersonaV2(x, 'registro', 'id, email, matricola, uscita, nome, cognome', lez.id, 0, mt, '', ''))
       .find(y => (y.email && emailCanonica(st, y.email) === ce) || (mt && String(y.matricola).toUpperCase() === mt));
     if (!f) throw new Errore('Non risulti ancora firmato per questa lezione: firma dalla pagina e indica lì l\'orario di uscita.');
     if ((await cpListaV2(db, lez.id)).length) {
