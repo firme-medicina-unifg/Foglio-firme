@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf22';
+const VERSIONE = 'cf23';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -34,8 +34,20 @@ function aGoogle(perche) { return { err: 'Passo a Google', codice: 'CF_GOOGLE', 
 
 /* ---------------- database ---------------- */
 let PRONTO = false;
+/* cf23: la preparazione del database (CREATE/ALTER) sono scritture: sotto carico ogni server nuovo che Cloudflare accende
+ * la rifaceva e intasava il database. Ora si fa una volta sola: poi basta una lettura del segno «schema». */
+const SCHEMA_VER = 'cf23';
+async function schemaPronto(db) {
+  if (PRONTO && PRONTO2) return true;
+  try { const r = await db.prepare("SELECT v FROM conf WHERE k = 'schema'").first(); if (r && r.v === SCHEMA_VER) { PRONTO = true; PRONTO2 = true; return true; } } catch (e) {}
+  return false;
+}
+async function segnaSchema(db) {
+  if (PRONTO && PRONTO2) { try { await db.prepare("INSERT INTO conf (k, v) VALUES ('schema', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(SCHEMA_VER).run(); } catch (e) {} }
+}
 async function prepara(db) {
   if (PRONTO) return;
+  if (await schemaPronto(db)) return;
   await db.batch([
     db.prepare('CREATE TABLE IF NOT EXISTS conf (k TEXT PRIMARY KEY, v TEXT)'),
     db.prepare('CREATE TABLE IF NOT EXISTS firme (id TEXT PRIMARY KEY, lez TEXT NOT NULL, email TEXT NOT NULL, ec TEXT NOT NULL, mat TEXT NOT NULL, disp TEXT, imp TEXT, nome TEXT, cognome TEXT, uscita TEXT, firma TEXT, ora INTEGER, t TEXT, d TEXT, idem TEXT, stato INTEGER DEFAULT 0, preso INTEGER DEFAULT 0, motivo TEXT)'),
@@ -50,17 +62,20 @@ async function prepara(db) {
     db.prepare('DROP INDEX IF EXISTS rifirme_stato')
   ]);
   PRONTO = true;
+  await segnaSchema(db);
 }
 /* ===== Spostamento completo su Cloudflare (dicembre 2026): tabelle «vere» che sostituiscono il foglio ===== */
 const SCHEMA2 = ["CREATE TABLE IF NOT EXISTS lezioni (\n  id          TEXT PRIMARY KEY,\n  nome        TEXT NOT NULL,\n  data        TEXT NOT NULL,            \n  creata      INTEGER NOT NULL,         \n  aperta      INTEGER NOT NULL DEFAULT 0,   \n  gruppo      TEXT NOT NULL DEFAULT 'Entrambi',   \n  prof        TEXT NOT NULL DEFAULT '', \n  solo_qr     INTEGER NOT NULL DEFAULT 0,\n  fino        INTEGER,                  \n  riaperture  INTEGER NOT NULL DEFAULT 0,\n  cal         TEXT,                     \n  prof_fisso  TEXT                      \n)", "CREATE INDEX IF NOT EXISTS lezioni_data ON lezioni (data)", "CREATE TABLE IF NOT EXISTS registro (\n  id          TEXT PRIMARY KEY,\n  lez         TEXT NOT NULL,\n  ora         INTEGER NOT NULL,\n  email       TEXT NOT NULL DEFAULT '',\n  cognome     TEXT NOT NULL DEFAULT '',\n  nome        TEXT NOT NULL DEFAULT '',\n  matricola   TEXT NOT NULL,\n  firma       TEXT NOT NULL DEFAULT '', \n  uscita      TEXT NOT NULL DEFAULT '', \n  dispositivo TEXT NOT NULL DEFAULT '',\n  impronta    TEXT NOT NULL DEFAULT ''\n)", "CREATE UNIQUE INDEX IF NOT EXISTS registro_lez_mat ON registro (lez, matricola)", "CREATE INDEX IF NOT EXISTS registro_mat ON registro (matricola)", "CREATE TABLE IF NOT EXISTS contrappelli (\n  lez     TEXT NOT NULL,\n  n       INTEGER NOT NULL,\n  inizio  INTEGER NOT NULL,\n  fine    INTEGER,\n  margine INTEGER NOT NULL DEFAULT 0,\n  dati    TEXT,                          \n  PRIMARY KEY (lez, n)\n)", "CREATE TABLE IF NOT EXISTS rifirme_reg (\n  id          TEXT PRIMARY KEY,\n  lez         TEXT NOT NULL,\n  n           INTEGER NOT NULL,\n  ora         INTEGER NOT NULL,\n  email       TEXT NOT NULL DEFAULT '',\n  cognome     TEXT NOT NULL DEFAULT '',\n  nome        TEXT NOT NULL DEFAULT '',\n  matricola   TEXT NOT NULL,\n  firma       TEXT NOT NULL DEFAULT '',\n  dispositivo TEXT NOT NULL DEFAULT '',\n  impronta    TEXT NOT NULL DEFAULT ''\n)", "CREATE UNIQUE INDEX IF NOT EXISTS rifirme_reg_lez_n_mat ON rifirme_reg (lez, n, matricola)", "CREATE TABLE IF NOT EXISTS studenti (\n  matricola TEXT PRIMARY KEY,\n  cognome   TEXT NOT NULL,\n  nome      TEXT NOT NULL,\n  gruppo    TEXT NOT NULL CHECK (gruppo IN ('Pari', 'Dispari')),\n  ordine    INTEGER NOT NULL DEFAULT 0     \n)", "CREATE INDEX IF NOT EXISTS studenti_gruppo ON studenti (gruppo, ordine)", "CREATE TABLE IF NOT EXISTS richieste (\n  id        TEXT PRIMARY KEY,\n  lez       TEXT NOT NULL,\n  inviata   INTEGER NOT NULL,\n  email     TEXT NOT NULL DEFAULT '',\n  cognome   TEXT NOT NULL DEFAULT '',\n  nome      TEXT NOT NULL DEFAULT '',\n  matricola TEXT NOT NULL DEFAULT '',\n  motivo    TEXT NOT NULL DEFAULT '',\n  firma     TEXT NOT NULL DEFAULT '',\n  stato     TEXT NOT NULL DEFAULT '',\n  controllo TEXT NOT NULL DEFAULT '',\n  uscita    TEXT NOT NULL DEFAULT ''\n)", "CREATE INDEX IF NOT EXISTS richieste_lez ON richieste (lez)", "CREATE TABLE IF NOT EXISTS feedback (\n  id        TEXT PRIMARY KEY,\n  lez       TEXT NOT NULL DEFAULT '',\n  inviato   INTEGER NOT NULL,\n  tipo      TEXT NOT NULL DEFAULT '',\n  messaggio TEXT NOT NULL DEFAULT '',\n  email     TEXT NOT NULL DEFAULT '',\n  lezione   TEXT NOT NULL DEFAULT '',\n  stato     TEXT NOT NULL DEFAULT '',\n  voto      TEXT NOT NULL DEFAULT ''\n)", "CREATE TABLE IF NOT EXISTS alias (\n  vecchia     TEXT PRIMARY KEY,\n  nuova       TEXT NOT NULL,\n  nome        TEXT NOT NULL DEFAULT '',\n  aggiunta_da TEXT NOT NULL DEFAULT ''\n)", "CREATE TABLE IF NOT EXISTS rappresentanti (\n  email TEXT PRIMARY KEY,\n  nome  TEXT NOT NULL DEFAULT ''\n)", "CREATE TABLE IF NOT EXISTS archivio (\n  lez       TEXT PRIMARY KEY,\n  nome      TEXT NOT NULL,\n  data      TEXT NOT NULL,\n  gruppo    TEXT NOT NULL DEFAULT '',\n  presenze  TEXT NOT NULL DEFAULT '',   \n  archiviata INTEGER\n)", "CREATE TABLE IF NOT EXISTS sicurezza (\n  id       INTEGER PRIMARY KEY AUTOINCREMENT,\n  quando   INTEGER NOT NULL,\n  account  TEXT NOT NULL DEFAULT '',\n  evento   TEXT NOT NULL DEFAULT '',\n  dettaglio TEXT NOT NULL DEFAULT ''\n)", "CREATE INDEX IF NOT EXISTS sicurezza_quando ON sicurezza (quando)", "CREATE TABLE IF NOT EXISTS impara (\n  id          TEXT PRIMARY KEY,\n  creata      INTEGER NOT NULL,\n  fonte       TEXT NOT NULL DEFAULT '',\n  testo       TEXT NOT NULL DEFAULT '',\n  stato       TEXT NOT NULL DEFAULT '',\n  approvata_da TEXT NOT NULL DEFAULT ''\n)", "CREATE TABLE IF NOT EXISTS proprieta (\n  k TEXT PRIMARY KEY,\n  v TEXT NOT NULL\n)", "CREATE TABLE IF NOT EXISTS memoria (\n  k     TEXT PRIMARY KEY,\n  v     TEXT NOT NULL,\n  scade INTEGER NOT NULL\n)", "CREATE INDEX IF NOT EXISTS memoria_scade ON memoria (scade)", "CREATE TABLE IF NOT EXISTS posta (\n  id        TEXT PRIMARY KEY,\n  creata    INTEGER NOT NULL,\n  a         TEXT NOT NULL,        \n  oggetto   TEXT NOT NULL,\n  html      TEXT NOT NULL,\n  allegati  TEXT,                 \n  tentativi INTEGER NOT NULL DEFAULT 0,\n  stato     INTEGER NOT NULL DEFAULT 0,   \n  errore    TEXT\n)", "CREATE INDEX IF NOT EXISTS posta_stato ON posta (stato, creata)"];
 let PRONTO2 = false;
 async function prepara2(db) {
   if (PRONTO2) return;
+  if (await schemaPronto(db)) return;
   await db.batch(SCHEMA2.map(x => db.prepare(x)));
   // cf14: colonne nuove della posta (la tabella c'è già sul server): ALTER una volta sola, poi l'errore «duplicate column» si ignora
   for (const col of ['rispondi', 'ccn', 'nome']) { try { await db.prepare('ALTER TABLE posta ADD COLUMN ' + col + ' TEXT').run(); } catch (e) {} }
   for (const t of ['registro', 'rifirme_reg']) { try { await db.prepare('ALTER TABLE ' + t + ' ADD COLUMN idem TEXT').run(); } catch (e) {} }   // cf16: la stessa firma rimandata
   PRONTO2 = true;
+  await segnaSchema(db);
 }
 const MIGRA = {
   lezioni: ['id', 'nome', 'data', 'creata', 'aperta', 'gruppo', 'prof', 'solo_qr', 'fino', 'riaperture', 'cal', 'prof_fisso'],
@@ -3923,6 +3938,8 @@ export default {
       return risposta({ err: 'Non trovato.' }, 404);
     } catch (e) {
       console.log('errore: ' + (e && e.stack || e));
+      // cf23: dopo lo scambio niente «Passo a Google»: la pagina riconosce «troppe invocazioni simultanee» e riprova da sola
+      if (CONF && CONF.v2) return risposta({ err: 'Il server è pieno in questo momento (troppe invocazioni simultanee): riprovo da solo…', codice: 'CODA_PIENA', perche: String((e && e.message) || e).slice(0, 160) });
       return risposta(aGoogle('errore'));
     }
   },
