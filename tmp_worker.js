@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf17';
+const VERSIONE = 'cf18';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -2299,6 +2299,121 @@ Object.assign(FIRMA_V2, {
     return { ok: true };
   }
 });
+/* =====================================================================================================================
+ *  cf18 — I LAVORI AUTOMATICI (cron di Cloudflare, ogni 5 minuti). Agiscono SOLO dopo lo scambio (conf v2 = '1');
+ *  prima li fa il foglio (puliziaAuto_, controllaLezioniAnnullate_). Stesse regole del foglio:
+ *  - lezioni del calendario annullate (o sparite) nel calendario ufficiale di oggi → eliminate da sole, solo se lo si vede
+ *    in DUE controlli di fila e il calendario di oggi risponde e ha lezioni;
+ *  - una volta al giorno: registro di sicurezza oltre 7 giorni; lezioni oltre 30 giorni (e tutte quelle dell'anno
+ *    accademico passato) → presenze effettive nell'archivio, PRIMA, e poi via firme, richieste, rifirme e lezione;
+ *    archivio degli anni passati: restano solo gli studenti ancora negli elenchi (elenchi vuoti = non si tocca niente);
+ *    memoria scaduta.
+ * ===================================================================================================================== */
+const SICUREZZA_GIORNI = 7, PULIZIA_MAX = 30;   // 30 lezioni per giro: D1 accetta al massimo 100 parametri per query
+async function annullateV2(db) {
+  const oggi = oggiRoma();
+  const mie = ((await db.prepare("SELECT * FROM lezioni WHERE data = ? AND cal IS NOT NULL AND cal <> ''").bind(oggi).all()).results || []).map(lezDaRiga);
+  if (!mie.length) return 'nessuna lezione del calendario oggi';
+  let ev = null;
+  try { ev = await upImpegni(db, romaMs(oggi, 0, 0), romaMs(piuGiorni(oggi, 1), 0, 0) - 1); } catch (e) { return 'calendario non raggiungibile'; }
+  const diOggi = (ev || []).filter(e => e.i && roma(Date.parse(e.i)).data === oggi);
+  if (!diOggi.length) return 'calendario senza lezioni oggi: non tocco niente';
+  const compat = (g, e) => !g || g === 'Entrambi' || !e.g || e.g === 'Entrambi' || e.g === g;
+  const fatte = [];
+  for (const l of mie) {
+    const uguali = diOggi.filter(e => (stessaLezione(l.cal, e.n) || stessaLezione(l.nome, e.n)) && compat(l.gruppo, e));
+    const motivo = !uguali.length ? 'sparita dal calendario' : uguali.every(e => e.x) ? 'annullata nel calendario' : '';
+    const k = 'annul_' + l.id;
+    if (!motivo) { await db.prepare('DELETE FROM memoria WHERE k = ?').bind(k).run(); continue; }
+    if (!(await memLeggi(db, k))) { await memScrivi(db, k, String(Date.now()), 3600); continue; }   // prima volta: si aspetta il controllo dopo
+    try {
+      const r = await eliminaLezioneV2(db, l.id, true, 'sistema');
+      await db.prepare('DELETE FROM memoria WHERE k = ?').bind(k).run();
+      await registraV2(db, 'sistema', 'Lezione annullata dal calendario', '«' + l.nome + '» del ' + l.data + ': ' + motivo + ', eliminata da sola con ' + r.firmeEliminate + (r.firmeEliminate === 1 ? ' firma' : ' firme'));
+      fatte.push(l.nome);
+    } catch (e) { console.log('annullata ' + l.id + ': ' + (e && e.message)); }
+  }
+  if (fatte.length) {   // le percentuali si ricalcolano subito: via le copie del calendario
+    const aa = annoAccademico(), link = await upLink(db);
+    await memTogli(db, ['semcal_' + link.slice(-24) + '_' + aa.da, 'up_sett_' + luned(oggi).replace(/-/g, '')]);
+  }
+  return fatte.length ? 'eliminate: ' + fatte.join(', ') : 'nessuna annullata';
+}
+/** Presenze che contano (come presenzeEffettive_): con il contrappello finito, solo chi ha rifirmato o era già uscito. */
+function presenzeEffettiveV2(pres, cpLista, rifirmati) {
+  const c = (cpLista || [])[0];
+  if (!c) return pres;
+  if (!c.fine && Date.now() - c.inizio < CP_DURATA_MAX_MS + 3 * 60000) return pres;
+  const ini = minuti(roma(c.inizio).ora), out = {};
+  Object.keys(pres).forEach(m => { const u = pres[m]; if (rifirmati[m] || (u && minuti(u) <= ini + margineCp(c))) out[m] = u; });
+  return out;
+}
+async function pulisciLezioniVecchieV2(db) {
+  const limite = Date.now() - LEZIONE_DURATA_GIORNI * 86400000, inizioAnno = annoAccademico().da;
+  const vecchie = ((await db.prepare('SELECT * FROM lezioni WHERE data < ? OR creata < ? ORDER BY creata LIMIT ?').bind(inizioAnno, limite, PULIZIA_MAX).all()).results || []).map(lezDaRiga);
+  if (vecchie.length) {
+    const ids = vecchie.map(l => l.id), segni = ids.map(() => '?').join(',');
+    const [fR, rR, cR] = await Promise.all([
+      db.prepare('SELECT lez, matricola, uscita FROM registro WHERE lez IN (' + segni + ')').bind(...ids).all(),
+      db.prepare('SELECT DISTINCT lez, matricola FROM rifirme_reg WHERE lez IN (' + segni + ')').bind(...ids).all(),
+      db.prepare('SELECT k, v FROM proprieta WHERE k IN (' + ids.map(() => '?').join(',') + ')').bind(...ids.map(i => 'CP_' + i)).all()
+    ]);
+    const pres = {}, rif = {}, cp = {};
+    (fR.results || []).forEach(r => { (pres[r.lez] = pres[r.lez] || {})[String(r.matricola).toUpperCase()] = r.uscita || ''; });
+    (rR.results || []).forEach(r => { (rif[r.lez] = rif[r.lez] || {})[String(r.matricola).toUpperCase()] = 1; });
+    (cR.results || []).forEach(r => { try { cp[r.k.slice(3)] = JSON.parse(r.v); } catch (e) {} });
+    const quando = Date.now();
+    // 1) PRIMA l'archivio (se non riesce, non si cancella niente: il batch è tutto o niente)
+    const st = vecchie.map(l => db.prepare('INSERT OR IGNORE INTO archivio (lez, nome, data, gruppo, presenze, archiviata) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(l.id, testoSicuro(l.nome), l.data, l.gruppo, JSON.stringify(presenzeEffettiveV2(pres[l.id] || {}, cp[l.id], rif[l.id] || {})), quando));
+    // 2) poi firme, richieste, rifirme, proprietà della lezione e lezione
+    ['registro', 'richieste', 'rifirme_reg', 'contrappelli'].forEach(t => st.push(db.prepare('DELETE FROM ' + t + ' WHERE lez IN (' + segni + ')').bind(...ids)));
+    const kp = [].concat.apply([], ids.map(i => ['CP_' + i, 'LEZCAL_' + i, 'PROFFISSO_' + i]));
+    st.push(db.prepare('DELETE FROM proprieta WHERE k IN (' + kp.map(() => '?').join(',') + ')').bind(...kp));
+    st.push(db.prepare('DELETE FROM lezioni WHERE id IN (' + segni + ')').bind(...ids));
+    await db.batch(st);
+    await registraV2(db, 'sistema', 'Pulizia automatica', vecchie.length + ' lezioni più vecchie di ' + LEZIONE_DURATA_GIORNI + ' giorni archiviate e cancellate');
+  }
+  // 3) archivio degli anni accademici passati: restano solo le presenze di chi è ancora negli elenchi
+  const vecchio = ((await db.prepare('SELECT lez, presenze FROM archivio WHERE data < ?').bind(inizioAnno).all()).results || []);
+  let tolte = 0;
+  if (vecchio.length) {
+    const el = {};
+    ((await db.prepare('SELECT matricola FROM studenti').all()).results || []).forEach(r => { el[String(r.matricola).toUpperCase()] = 1; });
+    if (Object.keys(el).length) {
+      const st = [];
+      vecchio.forEach(r => {
+        let p = {}; try { p = JSON.parse(r.presenze || '{}') || {}; } catch (e) {}
+        const tieni = {}, chi = Object.keys(p);
+        chi.forEach(m => { if (el[String(m).toUpperCase()]) tieni[m] = p[m]; });
+        const n = Object.keys(tieni).length;
+        if (!n) { st.push(db.prepare('DELETE FROM archivio WHERE lez = ?').bind(r.lez)); tolte++; }
+        else if (n !== chi.length) st.push(db.prepare('UPDATE archivio SET presenze = ? WHERE lez = ?').bind(JSON.stringify(tieni), r.lez));
+      });
+      if (st.length) await db.batch(st);
+    }
+  }
+  return { cancellate: vecchie.length, archivioTolte: tolte, ancora: vecchie.length === PULIZIA_MAX };
+}
+async function puliziaGiornoV2(db) {
+  const oggi = oggiRoma();
+  if ((await propV2(db, 'PULIZIA_GIORNO')) === oggi) return null;
+  await db.batch([
+    db.prepare('DELETE FROM sicurezza WHERE quando < ?').bind(Date.now() - SICUREZZA_GIORNI * 86400000),
+    db.prepare('DELETE FROM memoria WHERE scade < ?').bind(Date.now())
+  ]);
+  const r = await pulisciLezioniVecchieV2(db);
+  if (!r.ancora) await propSalvaV2(db, 'PULIZIA_GIORNO', oggi);   // tante lezioni insieme: si continua al giro dopo
+  return r;
+}
+async function giroAutomatico(env) {
+  await prepara(env.DB); await prepara2(env.DB);
+  if (!(await modoV2(env.DB))) return 'prima dello scambio: lo fa il foglio';
+  const esito = {};
+  try { esito.annullate = await annullateV2(env.DB); } catch (e) { esito.annullate = 'errore: ' + (e && e.message); }
+  try { esito.pulizia = await puliziaGiornoV2(env.DB); } catch (e) { esito.pulizia = 'errore: ' + (e && e.message); }
+  return esito;
+}
 async function mioGruppoV2(db, c, email) {
   const m = matricolaDaEmail(c.stato || {}, email);
   if (!m) return '';
@@ -2481,6 +2596,10 @@ export default {
       console.log('errore: ' + (e && e.stack || e));
       return risposta(aGoogle('errore'));
     }
+  },
+  // cf18: il giro automatico ogni 5 minuti (cron «*/5 * * * *»)
+  async scheduled(ev, env, ctx) {
+    ctx.waitUntil(giroAutomatico(env).then(r => console.log('giro: ' + JSON.stringify(r)), e => console.log('giro: errore ' + (e && e.stack || e))));
   }
 };
-export { calcolaPresenzeV2, semestreCalendarioV2, collegaMatricolaV2, passCrea, FIRMA_V2, paginaV2, confV2, PROF_V2, toltoV2, trovaPersonaV2, emailProfOk, emailDelDocente, genTessereV2, tesseraRevocataV2, stessaLezione, romaMs, luned, upMappa, lezioneDaCalendarioV2, AREA_V2, areaV2, passAccEmail, eliminaLezioneV2, lezDaRiga, accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
+export { giroAutomatico, pulisciLezioniVecchieV2, annullateV2, calcolaPresenzeV2, semestreCalendarioV2, collegaMatricolaV2, passCrea, FIRMA_V2, paginaV2, confV2, PROF_V2, toltoV2, trovaPersonaV2, emailProfOk, emailDelDocente, genTessereV2, tesseraRevocataV2, stessaLezione, romaMs, luned, upMappa, lezioneDaCalendarioV2, AREA_V2, areaV2, passAccEmail, eliminaLezioneV2, lezDaRiga, accoda, postaDaMandare, postaFatto, soloUnifg, migra, migraConta, prepara2, accedi, emailDaGoogle, tesseraCrea, passCreaAcc, servi, invia, apri, verifica, verificaCp, inviaCp, qrOk, codiceQr, tessera, passValido, nomeTorna, roma, emailCanonica, hmac, daB64url };
