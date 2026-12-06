@@ -1,0 +1,23 @@
+--- /home/claude/v159/Codice.gs	2026-12-06 10:00:51.594958090 +0100
++++ /home/claude/v160/Codice.gs	2026-12-06 10:12:50.364367359 +0100
+@@ -12705,7 +12705,6 @@
+           " · versione " + VERS_PAGINA +
+           " · immagine " + Math.round(firma.length / 1024) + " KB";
+         if(window.console) console.log(riga);
+-        if(D.admin === "1"){ var pt = $("doneTempi") || document.createElement("p"); pt.id = "doneTempi"; pt.className = "muted"; pt.style.cssText = "font-size:12px;margin-top:10px;opacity:.75"; pt.textContent = riga; $("doneMsg").after(pt); }
+       } catch(eT){}
+       I.set($("doneName"), "Firma registrata, {nome}!", { nome: r.nome });
+       I.set($("doneMsg"), r.mail === true ? "Ti abbiamo mandato una email di conferma a {email}. Puoi chiudere la pagina." : "La tua firma è stata registrata. Puoi chiudere la pagina.", { email: r.email });
+@@ -16583,11 +16582,7 @@
+     var bd = document.body.dataset; bd.pass = d.pass || ""; bd.esito = d.qrEsito || ""; bd.admin = d.admin || ""; bd.home = d.home || CFG.home;
+     if(d.admin){
+       var ab = document.getElementById("adminBar"), hl = document.getElementById("homeLink"); if(ab) ab.hidden = false; if(hl) hl.href = bd.home;
+-      var ms = d.ms || {}, tot = Date.now() - tPost, g = ms.google || 0, sec = function(x){ return (Math.round(x / 100) / 10).toString().replace(".", ","); };
+-      var riga = document.createElement("div");
+-      riga.style.cssText = "position:fixed;left:8px;bottom:8px;z-index:99998;background:rgba(20,24,36,.82);color:#fff;font:600 11px/1.3 system-ui,sans-serif;padding:5px 8px;border-radius:8px;pointer-events:none";
+-      riga.textContent = ms.cf !== undefined ? "⏱ pagina " + sec(tPost - tAvvio) + " s · Cloudflare " + sec(tot) + " s (lavoro " + sec(ms.cf) + ")" + (giri ? " · " + giri + " riprove" : "") : "⏱ pagina " + sec(tPost - tAvvio) + " s · Google " + sec(tot) + " s (lavoro " + sec(g) + ": tessera " + sec(ms.tessera || 0) + ", QR " + sec(ms.qr || 0) + ", lezione " + sec(ms.lezione || 0) + " · viaggio " + sec(Math.max(0, tot - g)) + ")" + (giri ? " · " + giri + " riprove" : "") + (CF0 ? " · Cloudflare: " + (CFP || "-") : " · Cloudflare non ancora ricordato");
+-      document.body.appendChild(riga); setTimeout(function(){ riga.remove(); }, 15000);
++      // 6/12 (v160): niente più riga dei tempi sullo schermo
+     }
+   }, function(){});
+   /* la pagina chiede i dati della lezione: arrivano dal timbro già partito (nessuna chiamata in più) */
