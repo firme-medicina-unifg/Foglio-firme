@@ -78,5 +78,5 @@ r = await pag('mario', 'imparaJarvis', ['L3', 'L\'insulina abbassa la glicemia n
 const note = (await env.DB.prepare("SELECT testo, stato FROM impara WHERE stato = 'Da approvare'").all()).results;
 v(note.length === 1 && /ricevimento/.test(note[0].testo), 'solo la nota pratica, da approvare: ' + JSON.stringify(note));
 v((await env.DB.prepare("SELECT COUNT(*) AS n FROM sicurezza WHERE evento = 'Jarvis: nota scartata'").first()).n === 2, 'note scartate nel registro');
-r = await pag('mario', 'chiediJarvis', ['L3', [{ r: 'user', t: 'ciao' }], {}]); v(r.ok && r.ok.ok === false, 'riserva non ancora qui');
+r = await pag('mario', 'chiediJarvis', ['L3', [{ r: 'user', t: 'ciao' }], {}]); v(r.ok && r.ok.ok && r.ok.modello === 'pronta' && /^Ciao!/.test(r.ok.testo), 'riserva: saluto senza AI ' + JSON.stringify(r));
 console.log('t_jarvis ' + ok + '/' + (ok + no));

@@ -1,0 +1,11 @@
+--- /home/claude/v156/Codice.gs	2026-12-06 00:15:31.336118807 +0100
++++ /home/claude/v157/Codice.gs	2026-12-06 01:22:27.922970544 +0100
+@@ -6665,7 +6665,7 @@
+   if (cache.get('cf_posta')) return 'postino già in giro';
+   cache.put('cf_posta', '1', 120);
+   try {
+-    const r = cfChiama_({ op: 'posta', max: 10 });
++    const r = cfChiama_({ op: 'posta', max: 10, rimaste: emailRimaste_() });   // 6/12 (cf21): l'area riservata su Cloudflare mostra le email rimaste oggi
+     const lista = r.posta || [];
+     if (!lista.length) return 'niente posta';
+     const ok = [], ko = [];

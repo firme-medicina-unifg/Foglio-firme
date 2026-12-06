@@ -76,5 +76,5 @@ r = await pag('anna', { l: 'LQ', t: tA }); v(r.ok && r.ok.qrEsito === 'ok' && r.
 r = await pag('mario', { l: 'LQ', t: tA }); v(r.ok && r.ok.qrEsito === 'invito_altro' && !r.ok.pass, 'invito di un altro');
 ORA += 5 * 3600 * 1000;
 r = await pag('anna', { l: 'LQ', t: tA }); v(r.ok && r.ok.qrEsito === 'invito_scaduto', 'scaduto');
-v((await prof('chiediJarvisProf', ['L1', []])).ok.ok === false, 'riserva non ancora qui');
+r = await prof('chiediJarvisProf', ['L1', []]); v(r.ok && r.ok.modello === 'antispam', 'riserva prof: messaggio vuoto = anti-spam come il foglio ' + JSON.stringify(r));
 console.log('t_jprof ' + ok + '/' + (ok + no));

@@ -1,0 +1,6 @@
+const OPS=[[6668, 6669, 51, 1871987731, "ICAgIGNvbnN0IHIgPSBjZkNoaWFtYV8oeyBvcDogJ3Bvc3RhJywgbWF4OiAxMCwgcmltYXN0ZTogZW1haWxSaW1hc3RlXygpIH0pOyAgIC8vIDYvMTIgKGNmMjEpOiBsJ2FyZWEgcmlzZXJ2YXRhIHN1IENsb3VkZmxhcmUgbW9zdHJhIGxlIGVtYWlsIHJpbWFzdGUgb2dnaQo="]];const m=monaco.editor.getModels().find(x=>x.getValue().length>100000);
+const dj=s=>{let h=5381;for(let i=0;i<s.length;i++)h=(Math.imul(h,33)^s.charCodeAt(i))>>>0;return h;};
+const dec=s=>new TextDecoder().decode(Uint8Array.from(atob(s),c=>c.charCodeAt(0)));
+const hash=async()=>{let v=m.getValue();const N=String.fromCharCode(10);while(v.endsWith(N))v=v.slice(0,-1);const d=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v));return [...new Uint8Array(d)].map(b=>b.toString(16).padStart(2,'0')).join('').slice(0,16)+' '+v.split(N).length;};
+const err=[];for(const [sl,el,len,h] of OPS){const t=m.getValueInRange(new monaco.Range(sl,1,el,1));if(t.length!==len||dj(t)!==h)err.push(sl);}
+if(err.length)'CONTROLLO FALLITO righe '+err.join(',');else{m.pushEditOperations([],OPS.map(([sl,el,len,h,n])=>({range:new monaco.Range(sl,1,el,1),text:dec(n)})),()=>null);'fatto: '+(await hash())+' (atteso alla fine 8c2b4ae09a36258d)';}
