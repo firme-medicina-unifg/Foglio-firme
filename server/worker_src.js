@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf27';
+const VERSIONE = 'cf28';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -783,6 +783,11 @@ const AREA_V2 = {
     }
     // le lezioni del calendario: non prima di 5 minuti dall'inizio; solo quella in corso o la prossima, mai una già finita
     const trovata = await richiediOrarioV2(db, nome, data, gruppo), cal = trovata.uguale;
+    // cf28 (7/12): i rappresentanti creano solo lezioni del calendario; il proprietario anche a mano
+    if (x.email !== x.owner && !cal) {
+      await registraV2(db, x.email, 'Lezione rifiutata', 'non è nel calendario: ' + testoSicuro(nome).slice(0, 60) + ' ' + data);
+      throw new Errore('Puoi creare solo le lezioni del calendario: sceglila tra quelle «Dal calendario».');
+    }
     if (cal && trovata.fine && trovata.fine <= Date.now())
       throw new Errore('«' + cal + '» è già finita (' + (oggiRoma() === data ? 'alle ' : 'il ' + data.slice(8, 10) + '/' + data.slice(5, 7) + ' alle ') + roma(trovata.fine).ora +
         ', calendario): del calendario si può creare solo la lezione in corso o la prossima.');

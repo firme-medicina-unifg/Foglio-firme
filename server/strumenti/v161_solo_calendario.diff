@@ -1,0 +1,125 @@
+--- /home/claude/v160/Codice.gs	2026-12-06 10:12:50.364367359 +0100
++++ /home/claude/v161/Codice.gs	2026-12-07 00:42:01.355985398 +0100
+@@ -7564,11 +7564,15 @@
+ .sg-b{flex:none;scroll-snap-align:start;display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:190px;max-width:260px;padding:10px 13px;border:1.5px solid var(--line);border-radius:14px;background:var(--card);color:var(--fg);font:inherit;text-align:left;cursor:pointer;transition:border-color .15s,transform .15s}
+ .sg-b:hover,.sg-b:focus-visible{border-color:var(--ink)}
+ .sg-b:active{transform:scale(.97)}
+-.sg-b.primo{border-color:var(--ink);box-shadow:0 0 0 3px var(--ink-soft)}
++.sg-b.sel{border-color:#22c55e;box-shadow:0 0 0 3px rgba(34,197,94,.3)}
++.sugg-cal .sg-nota{margin:0;font-size:.8rem;font-weight:700;color:#c99a06}
++@media (prefers-color-scheme: dark){.sugg-cal .sg-nota{color:#facc15}}
++.sugg-cal .sg-vuoto{margin:0;font-size:.85rem;font-weight:700;color:var(--muted)}
+ .sg-b b{font-size:.98rem;line-height:1.25}
+ .sg-b .sg-t{font-size:.8rem;color:var(--muted)}
+ .sg-b .sg-prof{color:var(--fg);opacity:.85}
+-.sg-b .sg-tag{font-size:.7rem;font-weight:800;letter-spacing:.05em;text-transform:uppercase;color:var(--ink)}
++.sg-b .sg-tag{font-size:.7rem;font-weight:800;letter-spacing:.05em;text-transform:uppercase;color:var(--ink);margin-left:-4px}
++.sg-b.sel .sg-tag{color:#16a34a}
+ .sg-b .sg-tag.ora{color:var(--ok)}
+ .list li.sez{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 4px 6px;border:0;background:transparent;font-family:var(--f-display);font-weight:700;font-size:1.02rem;color:var(--ink)}
+ .list li.sez span{font-family:var(--f-body);font-size:.84rem;color:var(--muted);font-weight:700}
+@@ -7775,9 +7779,9 @@
+         <button type="button" data-nlg="Dispari" aria-pressed="false">Gruppo dispari</button>
+         <button type="button" data-nlg="Entrambi" aria-pressed="false">Pari e dispari</button>
+       </div>
+-      <div class="sugg-cal" id="nlSugg" hidden><span class="sg-h">Dal calendario · tocca per inserirla</span><div class="sg-l" id="nlSuggL" role="list"></div></div>
++      <div class="sugg-cal" id="nlSugg" hidden><span class="sg-h">Dal calendario · tocca per sceglierla</span><div class="sg-l" id="nlSuggL" role="list"></div><p class="sg-nota" id="nlSuggNota" hidden>La lezione contornata in verde è quella selezionata</p></div>
+       <p class="small cal-auto" id="nlCal" hidden></p>
+-      <div class="grid2">
++      <div class="grid2" id="nlCampi">
+         <div class="field"><label for="nlNome">Nome lezione</label><input id="nlNome" list="nomiPrec" placeholder="Es. Immunologia" autocomplete="off" maxlength="80"></div>
+         <div class="field"><label for="nlData">Data</label><input id="nlData" type="date"></div>
+       </div>
+@@ -8280,7 +8284,8 @@
+     if(r.firma) document.body.dataset.firma = r.firma;
+     lessons = (r.lezioni || []).filter(function(x){ return !LEZ_VIA[x.id]; });   // eliminata ma il foglio non ha ancora finito: non torna
+     aiStato = r.ai || { configurata: false }; waNum = r.whatsapp || ""; profList = r.prof || []; proprietario = r.proprietario || "";
+-    io = r.io || ""; sonoProprietario = !!r.sonoProprietario; amministratori = r.amministratori || []; nomi = r.nomi || {};
++    io = r.io || ""; var eraProp = sonoProprietario; sonoProprietario = !!r.sonoProprietario; amministratori = r.amministratori || []; nomi = r.nomi || {};
++    if(eraProp !== sonoProprietario) mostraSugg();   // v161: solo il proprietario scrive nome e data a mano
+     if(!gruppoDaMe && (r.mioGruppo === "Pari" || r.mioGruppo === "Dispari")){   // all'apertura: il gruppo del rappresentante (poi si cambia a mano)
+       gruppoDaMe = true; mioGruppo = r.mioGruppo; gruppo = r.mioGruppo; nlGruppo = r.mioGruppo;
+       segna("[data-nlg]", "data-nlg", nlGruppo); autoGruppoNl(); mostraSugg();
+@@ -8673,7 +8678,16 @@
+   /* la lezione più vicina (quella in corso o la prossima) dal calendario ufficiale: un tocco e nome, data e gruppo sono già scritti */
+   /* solo le lezioni del gruppo scelto: pari → solo pari, dispari → solo dispari, pari e dispari → solo quelle in comune.
+      Quelle senza gruppo nel calendario compaiono in tutti e tre, con «gruppo non indicato». */
+-  var suggLista = null;
++  var suggLista = null, suggSel = "";   // suggSel: la lezione del calendario scelta (contornata in verde)
++  /* 7/12 (v161): i rappresentanti (non il proprietario) creano SOLO lezioni del calendario: niente nome e data scritti a mano */
++  function soloCal(){ return !sonoProprietario; }
++  function chiaveSugg(x){ return x.nome + "|" + x.data + "|" + (x.gruppo || ""); }
++  function scegliSugg(x){
++    suggSel = chiaveSugg(x);
++    $("nlNome").value = x.nome; $("nlData").value = x.data;
++    if(x.gruppo){ nlGruppo = x.gruppo; segna("[data-nlg]", "data-nlg", nlGruppo); }
++    calUlt = ""; guardaCalendario();
++  }
+   function suggerimenti(){
+     call("suggerimentiLezione").then(function(lista){ suggLista = lista || []; autoGruppoNl(); mostraSugg(); }).catch(function(){ $("nlSugg").hidden = true; });
+   }
+@@ -8686,9 +8700,20 @@
+     if(g !== nlGruppo){ nlGruppo = g; segna("[data-nlg]", "data-nlg", nlGruppo); }
+   }
+   function mostraSugg(){
+-    var box = $("nlSugg"), l = $("nlSuggL"); l.innerHTML = "";
+-    if(!suggLista || !suggLista.length){ box.hidden = true; return; }
+-    var lista = suggLista.filter(function(x){ return !x.gruppo || x.gruppo === nlGruppo; });
++    var box = $("nlSugg"), l = $("nlSuggL"), nota = $("nlSuggNota"), solo = soloCal(); l.innerHTML = "";
++    $("nlCampi").hidden = solo;
++    var lista = (suggLista || []).filter(function(x){ return !x.gruppo || x.gruppo === nlGruppo; });
++    if(!lista.some(function(x){ return chiaveSugg(x) === suggSel; })){   // la scelta non c'è più (altro gruppo, lezione passata)
++      suggSel = "";
++      if(solo){ $("nlNome").value = ""; $("nlData").value = ""; if(lista.length) scegliSugg(lista[0]); }   // ai rappresentanti: già scelta la prossima
++    }
++    nota.hidden = !suggSel;
++    $("nlBtn").disabled = solo && !suggSel;
++    if(!suggLista || !suggLista.length){
++      box.hidden = !solo;
++      if(solo) l.appendChild(el("p", "sg-vuoto", "Nessuna lezione del calendario da creare adesso."));
++      return;
++    }
+     box.hidden = false;
+     if(!lista.length){
+       l.appendChild(el("span", "sg-t", nlGruppo === "Entrambi" ? "Nessuna lezione in comune per pari e dispari nei prossimi giorni." : "Nessuna lezione del gruppo " + nomeG(nlGruppo) + " nei prossimi giorni."));
+@@ -8698,18 +8723,17 @@
+       var oggi = new Date(); var kOggi = oggi.getFullYear() + "-" + ("0" + (oggi.getMonth() + 1)).slice(-2) + "-" + ("0" + oggi.getDate()).slice(-2);
+       var dom = new Date(oggi.getTime() + 86400000); var kDom = dom.getFullYear() + "-" + ("0" + (dom.getMonth() + 1)).slice(-2) + "-" + ("0" + dom.getDate()).slice(-2);
+       lista.forEach(function(x, i){
+-        var b = el("button", "sg-b" + (i === 0 ? " primo" : "")); b.type = "button"; b.setAttribute("role", "listitem");
++        var b = el("button", "sg-b" + (chiaveSugg(x) === suggSel ? " sel" : "")); b.type = "button"; b.setAttribute("role", "listitem"); b.setAttribute("aria-pressed", chiaveSugg(x) === suggSel);
+         var quando = x.data === kOggi ? "oggi" : x.data === kDom ? "domani" : shortDate(x.data);
+-        b.append(el("span", "sg-tag" + (x.inCorso ? " ora" : ""), x.inCorso ? "In corso" : i === 0 ? "Prossima" : "Poi"),
++        b.append(el("span", "sg-tag" + (x.inCorso ? " ora" : ""), x.inCorso ? "In corso" : i === 0 ? "Prossima lezione" : "Poi"),
+                  el("b", "", x.nome),
+                  el("span", "sg-t", quando + " · " + x.inizio + "–" + x.fine + (x.gruppo ? "" : " · gruppo non indicato") + (x.aula ? " · " + x.aula : "")));
+         if(x.docente) b.append(el("span", "sg-t sg-prof", "👤 " + nomeDocente(x.docente)));
+         b.onclick = function(){
+-          $("nlNome").value = x.nome; $("nlData").value = x.data;
+-          if(x.gruppo){ nlScelto = true; nlGruppo = x.gruppo; segna("[data-nlg]", "data-nlg", nlGruppo); }
+-          calUlt = ""; guardaCalendario();
++          if(x.gruppo) nlScelto = true;
++          scegliSugg(x); mostraSugg();
+           if(window.matchMedia && !matchMedia("(prefers-reduced-motion: reduce)").matches) $("nlNome").animate([{ boxShadow: "0 0 0 4px var(--ink-soft)" }, { boxShadow: "0 0 0 0 transparent" }], { duration: 700 });
+-          toast("Inserita: " + x.nome);
++          toast("Selezionata: " + x.nome);
+         };
+         l.appendChild(b);
+       });
+@@ -8781,6 +8805,7 @@
+   $("newForm").addEventListener("submit", function(e){
+     e.preventDefault();
+     var nome = $("nlNome").value.trim(), data = $("nlData").value, err = $("nlErr");
++    if(soloCal() && !suggSel){ err.textContent = "Scegli una lezione dal calendario."; err.hidden = false; return; }
+     if(!nome){ err.textContent = "Scrivi il nome della lezione."; err.hidden = false; return; }
+     if(!data){ err.textContent = "Scegli la data."; err.hidden = false; return; }
+     var presto = troppoPresto(nome, data, nlGruppo);
+@@ -8816,7 +8841,7 @@
+     gruppo = l.gruppo === "Entrambi" ? "Pari" : l.gruppo;
+     var bxG = $("box" + gruppo); if(bxG) bxG.open = true;
+     renderLessons();
+-    $("nlNome").value = "";
++    $("nlNome").value = ""; suggSel = ""; mostraSugg();   // v161: si riparte dalla prossima lezione del calendario
+     var mostra = function(){ l.salvata.then(function(){ var card = aggiungiPronto(l); card.scrollIntoView({ behavior: "smooth", block: "start" }); }).catch(function(){}); };
+     if(l.soloQr) mostra(); else chiediProf(l, mostra);   // con il link: prima l'email del professore per la sua area
+   });

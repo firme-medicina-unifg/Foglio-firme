@@ -80,6 +80,13 @@ r = await chiama(OWNER, 'creaLezione', ['Fisiologia', oggi, 'Dispari']);
 v(r.err && /Troppo presto/.test(r.err), 'gruppo dispari dentro una lezione in comune');
 r = await chiama(OWNER, 'creaLezione', ['Laboratorio di inglese', oggi, 'Pari']);
 v(r.ok && !r.ok.cal, 'nome libero');
+// cf28: i rappresentanti solo lezioni del calendario
+await ins('v2', '1');
+r = await chiama(RAPP, 'creaLezione', ['Laboratorio di inglese', oggi, 'Pari']);
+v(r.err && /solo le lezioni del calendario/.test(r.err), 'rappresentante: nome libero no ' + JSON.stringify(r));
+r = await chiama(RAPP, 'creaLezione', ['Anatomia', oggi, 'Pari']);
+v(r.ok && r.ok.cal === true, 'rappresentante: lezione del calendario sì ' + JSON.stringify(r));
+await ins('v2', '');
 const domani = W.roma(ora + 26 * 60 * MIN).data;
 r = await chiama(OWNER, 'creaLezione', ['Patologia', domani, 'Dispari']);
 v(r.err && /Troppo presto/.test(r.err) && (domani === oggi || /di quel giorno/.test(r.err)), 'domani ' + JSON.stringify(r));
