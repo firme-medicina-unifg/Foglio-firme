@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf24';
+const VERSIONE = 'cf25';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -664,6 +664,27 @@ async function trovaLezioneV2(db, id) {
   return lezDaRiga(r);
 }
 async function propV2(db, k) { const r = await db.prepare('SELECT v FROM proprieta WHERE k = ?').bind(k).first(); return r ? r.v : ''; }
+/* cf25: memoria di pochi secondi dentro il server, per le cose lette a ogni firma che cambiano di rado (lezione, studente,
+ * generazione e revoche delle tessere, rappresentanti, WhatsApp). Con 250 persone insieme il database riceveva ~30 domande
+ * per firma e andava in sovraccarico. Ogni chiamata dell'area riservata/professore e ogni giro del foglio la svuotano. */
+let VELOCE = new Map();
+async function veloce(k, ms, fn) {
+  const v = VELOCE.get(k);
+  if (v && Date.now() - v.t < ms) return v.v;
+  const x = await fn();
+  if (VELOCE.size > 3000) VELOCE = new Map();
+  VELOCE.set(k, { t: Date.now(), v: x });
+  return x;
+}
+function svuotaVeloce() { VELOCE = new Map(); }
+/** Limite «tante richieste in poco tempo» tenuto nel server (niente scrittura nel database a ogni firma). */
+const LIMITI_MEM = new Map();
+function limitaMem(nome, chi, max, sec) {
+  const fin = Math.floor(Date.now() / 1000 / sec), k = nome + '|' + chi + '|' + fin;
+  if (LIMITI_MEM.size > 5000) LIMITI_MEM.clear();
+  const n = (LIMITI_MEM.get(k) || 0) + 1; LIMITI_MEM.set(k, n);
+  if (n > max) throw new Errore('Troppe richieste in poco tempo: aspetta qualche minuto e riprova.');
+}
 async function propSalvaV2(db, k, v) {
   if (v === null || v === undefined) await db.prepare('DELETE FROM proprieta WHERE k = ?').bind(k).run();
   else await db.prepare('INSERT INTO proprieta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').bind(k, String(v)).run();
@@ -676,7 +697,7 @@ async function registraV2(db, chi, evento, dettaglio) {
   try { await db.prepare('INSERT INTO sicurezza (quando, account, evento, dettaglio) VALUES (?, ?, ?, ?)').bind(Date.now(), String(chi || ''), String(evento).slice(0, 100), String(dettaglio || '').slice(0, 900)).run(); } catch (e) {}
 }
 async function amministratoriV2(db) {
-  const r = await db.prepare('SELECT email FROM rappresentanti').all();
+  const r = await veloce('rapp', 30000, () => db.prepare('SELECT email FROM rappresentanti').all());
   return (r.results || []).map(x => String(x.email || '').trim().toLowerCase()).filter(e => DOMINIO.test(e));
 }
 async function studentiV2(db, gruppo) {
@@ -1153,10 +1174,11 @@ async function nomeVeroV2(db, c, email) {
 }
 async function logoV2(db) { return propV2(db, 'LOGO_PDF'); }
 /** Generazione delle tessere su Cloudflare (dopo lo scambio sostituisce stato.gen del foglio). */
-async function genTessereV2(db) { return (await propV2(db, 'TESSERE_GEN')) || '0'; }
+async function genTessereV2(db) { return veloce('gen', 15000, async () => (await propV2(db, 'TESSERE_GEN')) || '0'); }
 /** Revoca della singola persona: vale per le tessere nate prima della revoca (come tesseraVerificaV2_ del foglio). */
 async function tesseraRevocataV2(db, c, email, scadeMs) {
-  const r = String(await propV2(db, 'REVOCA_' + emailCanonica(c.stato || {}, email)) || '').split('|');
+  const k = 'REVOCA_' + emailCanonica(c.stato || {}, email);
+  const r = String(await veloce(k, 15000, () => propV2(db, k)) || '').split('|');
   return r[0] === 'R' && scadeMs - TESSERA_GIORNI * 86400000 < (+r[1] || 0);
 }
 Object.assign(AREA_V2, {
@@ -1323,9 +1345,12 @@ async function segnaToltoV2(db, lezId, matricola, email, c) {
 }
 /** Per la firma (pezzo 6): il professore l'ha tolto da questa lezione nelle ultime 6 ore? */
 async function toltoV2(db, c, lezId, matricola, email) {
-  const l = String(lezId).slice(0, 40);
-  if (matricola && await memLeggi(db, 'tolto_' + l + '_' + String(matricola).toUpperCase().slice(0, 30))) return true;
-  return !!(email && await memLeggi(db, 'tolto_' + l + '_' + emailCanonica(c.stato || {}, email).slice(0, 120)));
+  const l = String(lezId).slice(0, 40), k = [];
+  if (matricola) k.push('tolto_' + l + '_' + String(matricola).toUpperCase().slice(0, 30));
+  if (email) k.push('tolto_' + l + '_' + emailCanonica(c.stato || {}, email).slice(0, 120));
+  if (!k.length) return false;
+  const r = await db.prepare('SELECT 1 AS x FROM memoria WHERE k IN (' + k.map(() => '?').join(',') + ') AND scade > ? LIMIT 1').bind(...k, Date.now()).first();   // cf25: una domanda sola
+  return !!r;
 }
 function normNomeP(s) { return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim(); }
 function trovaPersonaV2(st, righe, a, perLink) {
@@ -1658,7 +1683,7 @@ async function confV2(env, c) {
 }
 function matricolaGrezza(email) { const m = String(email || '').match(/[._](\d{4,8})@/); return m ? m[1] : ''; }
 async function studenteV2(db, m) {
-  const r = await db.prepare('SELECT matricola, cognome, nome, gruppo FROM studenti WHERE matricola = ?').bind(String(m).toUpperCase()).first();
+  const r = await veloce('stu|' + String(m).toUpperCase(), 30000, () => db.prepare('SELECT matricola, cognome, nome, gruppo FROM studenti WHERE matricola = ?').bind(String(m).toUpperCase()).first());
   return r ? { matricola: String(r.matricola).toUpperCase(), cognome: maiuscole(r.cognome), nome: maiuscole(r.nome), gruppo: r.gruppo } : null;
 }
 /** La tessera, con le regole del foglio (tesseraVerificaV2_): generazione, revoca della persona, elenchi. */
@@ -1706,7 +1731,8 @@ async function controllaStudenteV2(x, email, nome, cognome, matricola, gruppo, l
   return s;
 }
 async function lezFirmaV2(x, l) {
-  const lez = await trovaLezioneV2(x.db, l);
+  // cf25: la lezione per la pagina firme resta 3 secondi in memoria (chiusura e scadenza le ricontrolla comunque la scrittura)
+  const lez = Object.assign({}, await veloce('lez|' + String(l || '').slice(0, 40), 3000, () => trovaLezioneV2(x.db, l)));
   if (serveProf(lez)) throw new Errore(MSG_AREA_PROF);
   return lez;
 }
@@ -1826,7 +1852,7 @@ async function verificaCpV2(x, lez, d, senzaDoppioni) {
 }
 const FIRMA_V2 = {
   async verificaStudente(x, d) {
-    await limitaV2(x.db, 'dati', x.email, 25, 600);
+    limitaMem('dati', x.email, 25, 600);   // cf25: in memoria (prima una scrittura nel database a ogni passo)
     const lez = await lezFirmaV2(x, d.l);
     await incognitoV2(x, d, lez, d.cp ? 'Contrappello' : 'Firma');
     if (d.cp) return verificaCpV2(x, lez, d);
@@ -1846,7 +1872,7 @@ const FIRMA_V2 = {
       const g = await giaFirmatoV2(x, 'registro', lez.id, 0, '-', '', idem);
       if (g && g.stessa) { const m = await miaFirmaV2(x, lez.id); return { nome: m ? m.nome : '', email: x.email, mail: false, limite: true, cf: 1, v2: 1, t: { prima: 0, fila: 0, foglio: 0, tot: Date.now() - arrivo } }; }
     }
-    await limitaV2(x.db, 'firma', x.email, 10, 600);
+    limitaMem('firma', x.email, 10, 600);
     lezApertaV2(lez);
     await richiediQrV2(x, lez, d.pass);   // cf22: lezione «solo QR» (come richiediQr_ del foglio)
     const matricola = alias(x.c.stato, d.matricola);
@@ -1884,7 +1910,7 @@ const FIRMA_V2 = {
       const c0 = (await cpListaV2(x.db, lez.id)).find(y => y.n === +d.cp);
       if (c0) { const g = await giaFirmatoV2(x, 'rifirme_reg', lez.id, c0.n, '-', '', idem); if (g && g.stessa) return { nome: '', n: c0.n, email: x.email, cf: 1, v2: 1 }; }
     }
-    await limitaV2(x.db, 'cpfirma', x.email, 10, 600);
+    limitaMem('cpfirma', x.email, 10, 600);
     const s = await verificaCpV2(x, lez, d, true);
     const firma = firmaStudente(d.firma);
     await incognitoV2(x, d, lez, 'Contrappello');
@@ -1908,7 +1934,7 @@ async function infoPaginaV2(x, lez, esito, pass) {
   const ce = emailCanonica(st, email), mt = matricolaDaEmail(st, email);
   const s = mt ? await studenteV2(db, mt) : null;
   const kt = 'TEMA_' + (await hashB64('MD5', ce, 16)), kn = 'NV_f_' + (await hashB64('SHA-256', ce, 16));
-  const [tema, nv, wa, rapp] = await Promise.all([propV2(db, kt), propV2(db, kn), propV2(db, 'WHATSAPP'), amministratoriV2(db)]);
+  const [tema, nv, wa, rapp] = await Promise.all([propV2(db, kt), propV2(db, kn), veloce('wa', 30000, () => propV2(db, 'WHATSAPP')), amministratoriV2(db)]);
   const ora = Date.now(), r2 = roma(ora), nov = gl.novita || {};
   let temaO = null; try { temaO = tema ? JSON.parse(tema) : null; } catch (e) {}
   return {
@@ -3816,6 +3842,7 @@ async function eliminaLezioneV2(db, id, forzata, chi) {
 
 /** POST /v2: {fn, a, p} dalle pagine dell'area riservata. */
 async function areaV2(req, env) {
+  svuotaVeloce();   // cf25: chi lavora nell'area vede (e fa vedere) subito le modifiche
   let q = null;
   try { q = JSON.parse(await req.text()); } catch (e) {}
   if (!q || typeof q !== 'object' || typeof q.fn !== 'string') return { err: 'Richiesta non valida.' };
@@ -3862,6 +3889,7 @@ function servi(url, v2) {
 
 /* ---------------- il foglio Google (attivatore ogni minuto) ---------------- */
 async function sync(req, env) {
+  svuotaVeloce();
   await prepara(env.DB);
   let q = null;
   try { q = JSON.parse(await req.text()); } catch (e) {}
