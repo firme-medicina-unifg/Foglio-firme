@@ -1,0 +1,30 @@
+--- /home/claude/v162/Codice.gs	2026-12-07 12:26:30.361580266 +0100
++++ /home/claude/v163/Codice.gs	2026-12-07 12:30:08.348407192 +0100
+@@ -7571,8 +7571,7 @@
+ .sg-b b{font-size:.98rem;line-height:1.25}
+ .sg-b .sg-t{font-size:.8rem;color:var(--muted)}
+ .sg-b .sg-prof{color:var(--fg);opacity:.85}
+-.sg-b .sg-tag{font-size:.7rem;font-weight:800;letter-spacing:.05em;text-transform:uppercase;color:var(--ink);margin-left:-4px}
+-.sg-b.sel .sg-tag{color:#16a34a}
++.sg-b .sg-tag{font-size:.7rem;font-weight:800;letter-spacing:.05em;text-transform:uppercase;color:#16a34a;margin-left:-4px}   /* v163: «Prossima lezione» in verde */
+ .sg-b .sg-tag.ora{color:var(--ok)}
+ .list li.sez{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 4px 6px;border:0;background:transparent;font-family:var(--f-display);font-weight:700;font-size:1.02rem;color:var(--ink)}
+ .list li.sez span{font-family:var(--f-body);font-size:.84rem;color:var(--muted);font-weight:700}
+@@ -7779,7 +7778,7 @@
+         <button type="button" data-nlg="Dispari" aria-pressed="false">Gruppo dispari</button>
+         <button type="button" data-nlg="Entrambi" aria-pressed="false">Pari e dispari</button>
+       </div>
+-      <div class="sugg-cal" id="nlSugg" hidden><span class="sg-h">Dal calendario · tocca per sceglierla</span><div class="sg-l" id="nlSuggL" role="list"></div><p class="sg-nota" id="nlSuggNota" hidden>La lezione contornata in verde è quella selezionata</p></div>
++      <div class="sugg-cal" id="nlSugg" hidden><span class="sg-h">Dal calendario · tocca per sceglierla</span><div class="sg-l" id="nlSuggL" role="list"></div><p class="sg-nota" id="nlSuggNota" hidden>Clicca sulla prossima lezione per crearla</p></div>
+       <p class="small cal-auto" id="nlCal" hidden></p>
+       <div class="grid2" id="nlCampi">
+         <div class="field"><label for="nlNome">Nome lezione</label><input id="nlNome" list="nomiPrec" placeholder="Es. Immunologia" autocomplete="off" maxlength="80"></div>
+@@ -8707,7 +8706,7 @@
+       suggSel = "";
+       if(solo){ $("nlNome").value = ""; $("nlData").value = ""; if(lista.length) scegliSugg(lista[0]); }   // ai rappresentanti: già scelta la prossima
+     }
+-    nota.hidden = !suggSel;
++    nota.hidden = !lista.length;   // v163: l'invito si vede quando c'è una lezione da scegliere
+     $("nlBtn").disabled = solo && !suggSel;
+     if(!suggLista || !suggLista.length){
+       box.hidden = !solo;
