@@ -1,0 +1,79 @@
+--- /home/claude/v161/Codice.gs	2026-12-07 00:42:01.355985398 +0100
++++ /home/claude/v162/Codice.gs	2026-12-07 12:26:30.361580266 +0100
+@@ -9742,8 +9742,8 @@
+ .jva-note{font-size:.75rem;color:var(--muted);text-align:center;margin-top:6px}
+ .siri{position:fixed;left:0;top:0;pointer-events:none;z-index:80;overflow:visible}
+ @media (max-width:639px){
+-  .chat,.jva{height:100%;min-height:100dvh}
+-  .chat-box,.jva-box{min-height:100dvh;border-radius:0}
++  .chat,.jva{height:100dvh}   /* v162: niente min-height 100dvh, che teneva la barra di Jarvis sotto la tastiera */
++  .chat-box,.jva-box{height:100%;min-height:0;border-radius:0}
+ }
+ 
+ .siri-goccia{width:34px!important;height:34px!important;border-radius:50%;
+@@ -9785,6 +9785,21 @@
+   </div>
+ </div>
+ <script>
++/* v162: la barra per scrivere a Jarvis resta sopra la tastiera del telefono (anche su iPhone) */
++(function(){
++  var vv = window.visualViewport, j = document.getElementById("jva"); if(!vv || !j) return;
++  function adatta(giu){
++    if(j.hidden || !window.matchMedia("(max-width:639px)").matches){ j.style.top = ""; j.style.height = ""; j.style.bottom = ""; return; }
++    j.style.top = (vv.offsetTop || 0) + "px"; j.style.height = vv.height + "px"; j.style.bottom = "auto";
++    if(giu){ var log = document.getElementById("jvaLog"); if(log) log.scrollTop = log.scrollHeight; }
++  }
++  vv.addEventListener("resize", function(){ adatta(true); }); vv.addEventListener("scroll", function(){ adatta(false); });
++  document.addEventListener("focusin", function(e){ if(e.target && e.target.id === "jvaText"){ setTimeout(function(){ adatta(true); }, 60); setTimeout(function(){ adatta(true); }, 400); } });
++  document.addEventListener("focusout", function(e){ if(e.target && e.target.id === "jvaText") setTimeout(function(){ adatta(false); }, 400); });
++  new MutationObserver(function(){ adatta(true); }).observe(j, { attributes: true, attributeFilter: ["hidden"] });
++})();
++</script>
++<script>
+ (function(){
+   var $ = function(id){ return document.getElementById(id); };
+   var STAR = '<svg viewBox="0 0 24 24" fill="currentColor"><path fill="url(#jvP0)" d="M12 11.26L9.46 3.63C11.15 0.66 12.85 0.66 14.54 3.63Z"/><path fill="url(#jvP1)" d="M12.53 11.47L16.12 4.28C19.42 3.38 20.62 4.58 19.72 7.88Z"/><path fill="url(#jvP2)" d="M12.74 12L20.37 9.46C23.34 11.15 23.34 12.85 20.37 14.54Z"/><path fill="url(#jvP3)" d="M12.53 12.53L19.72 16.12C20.62 19.42 19.42 20.62 16.12 19.72Z"/><path fill="url(#jvP4)" d="M12 12.74L14.54 20.37C12.85 23.34 11.15 23.34 9.46 20.37Z"/><path fill="url(#jvP5)" d="M11.47 12.53L7.88 19.72C4.58 20.62 3.38 19.42 4.28 16.12Z"/><path fill="url(#jvP6)" d="M11.26 12L3.63 14.54C0.66 12.85 0.66 11.15 3.63 9.46Z"/><path fill="url(#jvP7)" d="M11.47 11.47L4.28 7.88C3.38 4.58 4.58 3.38 7.88 4.28Z"/></svg>';
+@@ -10778,8 +10793,8 @@
+ .fab .spark{width:58px;height:58px}
+ .siri{position:fixed;left:0;top:0;pointer-events:none;z-index:80;overflow:visible}
+ @media (max-width:639px){
+-  .chat,.jva{height:100%;min-height:100dvh}
+-  .chat-box,.jva-box{min-height:100dvh;border-radius:0}
++  .chat,.jva{height:100dvh}   /* v162: niente min-height 100dvh, che teneva la barra di Jarvis sotto la tastiera */
++  .chat-box,.jva-box{height:100%;min-height:0;border-radius:0}
+ }
+ 
+ .siri-goccia{width:34px!important;height:34px!important;border-radius:50%;
+@@ -15518,8 +15533,8 @@
+ .jva-note{font-size:.75rem;color:var(--muted);text-align:center;margin-top:6px}
+ .siri{position:fixed;left:0;top:0;pointer-events:none;z-index:80;overflow:visible}
+ @media (max-width:639px){
+-  .chat,.jva{height:100%;min-height:100dvh}
+-  .chat-box,.jva-box{min-height:100dvh;border-radius:0}
++  .chat,.jva{height:100dvh}   /* v162: niente min-height 100dvh, che teneva la barra di Jarvis sotto la tastiera */
++  .chat-box,.jva-box{height:100%;min-height:0;border-radius:0}
+ }
+ 
+ .siri-goccia{width:34px!important;height:34px!important;border-radius:50%;
+@@ -15566,6 +15581,21 @@
+   </div>
+ </div>
+ <script>
++/* v162: la barra per scrivere a Jarvis resta sopra la tastiera del telefono (anche su iPhone) */
++(function(){
++  var vv = window.visualViewport, j = document.getElementById("jva"); if(!vv || !j) return;
++  function adatta(giu){
++    if(j.hidden || !window.matchMedia("(max-width:639px)").matches){ j.style.top = ""; j.style.height = ""; j.style.bottom = ""; return; }
++    j.style.top = (vv.offsetTop || 0) + "px"; j.style.height = vv.height + "px"; j.style.bottom = "auto";
++    if(giu){ var log = document.getElementById("jvaLog"); if(log) log.scrollTop = log.scrollHeight; }
++  }
++  vv.addEventListener("resize", function(){ adatta(true); }); vv.addEventListener("scroll", function(){ adatta(false); });
++  document.addEventListener("focusin", function(e){ if(e.target && e.target.id === "jvaText"){ setTimeout(function(){ adatta(true); }, 60); setTimeout(function(){ adatta(true); }, 400); } });
++  document.addEventListener("focusout", function(e){ if(e.target && e.target.id === "jvaText") setTimeout(function(){ adatta(false); }, 400); });
++  new MutationObserver(function(){ adatta(true); }).observe(j, { attributes: true, attributeFilter: ["hidden"] });
++})();
++</script>
++<script>
+ (function(){
+   var $ = function(id){ return document.getElementById(id); };
+   var STAR = '<svg viewBox="0 0 24 24" fill="currentColor"><path fill="url(#jvP0)" d="M12 11.26L9.46 3.63C11.15 0.66 12.85 0.66 14.54 3.63Z"/><path fill="url(#jvP1)" d="M12.53 11.47L16.12 4.28C19.42 3.38 20.62 4.58 19.72 7.88Z"/><path fill="url(#jvP2)" d="M12.74 12L20.37 9.46C23.34 11.15 23.34 12.85 20.37 14.54Z"/><path fill="url(#jvP3)" d="M12.53 12.53L19.72 16.12C20.62 19.42 19.42 20.62 16.12 19.72Z"/><path fill="url(#jvP4)" d="M12 12.74L14.54 20.37C12.85 23.34 11.15 23.34 9.46 20.37Z"/><path fill="url(#jvP5)" d="M11.47 12.53L7.88 19.72C4.58 20.62 3.38 19.42 4.28 16.12Z"/><path fill="url(#jvP6)" d="M11.26 12L3.63 14.54C0.66 12.85 0.66 11.15 3.63 9.46Z"/><path fill="url(#jvP7)" d="M11.47 11.47L4.28 7.88C3.38 4.58 4.58 3.38 7.88 4.28Z"/></svg>';
