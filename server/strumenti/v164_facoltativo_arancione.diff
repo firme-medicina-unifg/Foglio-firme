@@ -1,0 +1,15 @@
+--- /home/claude/v163/Codice.gs	2026-12-07 12:36:22.822645014 +0100
++++ /home/claude/v164/Codice.gs	2026-12-07 19:09:06.760710149 +0100
+@@ -10916,9 +10916,10 @@
+ .menu-tbtn:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+ .menu-tbtn .ham{width:17px;height:17px;stroke-width:2.2}
+ .menu-tbtn .nv-dot{border-color:var(--bg)}
+-/* "facoltativo" dell'orario di uscita ben visibile */
++/* "facoltativo" dell'orario di uscita ben visibile, in arancione (7/12, v164) */
+ label[for="fUscita"] .opt,label[for="rqUscita"] .opt{display:inline-block;margin-left:6px;padding:3px 10px;border-radius:99px;vertical-align:1px;
+-  background:var(--ink-soft,rgba(79,95,230,.12));color:var(--ink,#4f5fe6);font-weight:700;font-size:.78rem;letter-spacing:.02em;text-transform:uppercase}
++  background:rgba(249,115,22,.15);color:#ea580c;font-weight:700;font-size:.78rem;letter-spacing:.02em;text-transform:uppercase}   /* v164: arancione */
++@media (prefers-color-scheme: dark){label[for="fUscita"] .opt,label[for="rqUscita"] .opt{background:rgba(251,146,60,.18);color:#fb923c}}
+ /* ---------- menu: saluto, presenze, personalizza ---------- */
+ .menu-pan{max-height:calc(100dvh - 120px);overflow-y:auto;overscroll-behavior:contain}
+ .mt-ciao{padding:10px 10px 12px;font:800 1.18rem var(--f-display,inherit);line-height:1.2;letter-spacing:-.01em}
