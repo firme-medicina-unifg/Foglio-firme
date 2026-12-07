@@ -1,5 +1,25 @@
 --- /home/claude/v162/Codice.gs	2026-12-07 12:26:30.361580266 +0100
-+++ /home/claude/v163/Codice.gs	2026-12-07 12:30:41.726253849 +0100
++++ /home/claude/v163/Codice.gs	2026-12-07 12:36:22.822645014 +0100
+@@ -2933,8 +2933,8 @@
+  * ========================================================= */
+ 
+ const QR_PASSO_MS = 5000;     // un codice nuovo ogni 5 secondi
+-const QR_TOLLERANZA_MS = 4000; // un QR vale finché è sullo schermo e ancora 4 secondi dopo il cambio (tra 4 e 9 secondi in tutto):
+-                               // il tempo per aprire il link e passare dall'account Google; scelta di Andrea (13/11): 5 s + 4 s
++const QR_TOLLERANZA_MS = 2000; // 7/12 (v163): un QR vale finché è sullo schermo e ancora 2 secondi dopo il cambio (tra 2 e 7 secondi in tutto):
++                               // il tempo per aprire il link e passare dall'account Google; scelta di Andrea (7/12): 5 s + 2 s (prima 4 s)
+ const PASS_VALIDO_SEC = 1200; // dopo averlo inquadrato hai 20 minuti per compilare e firmare
+ 
+ let SEGRETO_QR_ = null;   // letto una volta per chiamata: prima si rileggeva per ogni codice (lentissimo)
+@@ -2967,7 +2967,7 @@
+   if (codiceQr_(id, passo) !== q) return 'falso';
+   const t = quando || Date.now(), ora = Math.floor(t / QR_PASSO_MS), dentro = t % QR_PASSO_MS;
+   if (passo === ora) return 'ok';                                              // quello sullo schermo
+-  if (passo < ora && t - (passo + 1) * QR_PASSO_MS < QR_TOLLERANZA_MS) return 'ok';   // già cambiato da meno di 4 s: il telefono stava aprendo il link
++  if (passo < ora && t - (passo + 1) * QR_PASSO_MS < QR_TOLLERANZA_MS) return 'ok';   // già cambiato da meno di 2 s: il telefono stava aprendo il link
+   if (passo === ora + 1 && dentro > QR_PASSO_MS - 1000) return 'ok';           // orologio del proiettore un filo avanti
+   return 'scaduto';
+ }
 @@ -7571,8 +7571,7 @@
  .sg-b b{font-size:.98rem;line-height:1.25}
  .sg-b .sg-t{font-size:.8rem;color:var(--muted)}

@@ -24,7 +24,7 @@ const PAGINE = __PAGINE__;           // le pagine, messe qui quando si pubblica
 const STATO_MAX_MS = 3 * 60000;      // se il foglio non si fa sentire da 3 minuti, si passa tutto a Google
 const PASS_VALIDO_SEC = 1200;        // come PASS_VALIDO_SEC del foglio
 const MAX_FIRMA = 49000;
-const QR_PASSO_MS = 5000, QR_TOLLERANZA_MS = 4000;   // come il foglio
+const QR_PASSO_MS = 5000, QR_TOLLERANZA_MS = 2000;   // 7/12 (cf30): margine dopo il cambio del QR da 4 a 2 secondi
 const DOMINIO = /^[a-z0-9._%+\-]+@([a-z0-9\-]+\.)*unifg\.it$/i;
 
 const enc = new TextEncoder(), dec = new TextDecoder();
