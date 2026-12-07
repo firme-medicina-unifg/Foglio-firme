@@ -1,0 +1,209 @@
+--- /home/claude/v167/Codice.gs	2026-12-07 19:24:43.726690298 +0100
++++ /home/claude/v168/Codice.gs	2026-12-07 19:33:42.855068684 +0100
+@@ -9791,7 +9791,8 @@
+   function adatta(giu){
+     if(j.hidden || !window.matchMedia("(max-width:639px)").matches){ j.style.top = ""; j.style.height = ""; j.style.bottom = ""; return; }
+     j.style.top = (vv.offsetTop || 0) + "px"; j.style.height = vv.height + "px"; j.style.bottom = "auto";
+-    if(giu){ var log = document.getElementById("jvaLog"); if(log) log.scrollTop = log.scrollHeight; }
++    var a = document.activeElement, log = document.getElementById("jvaLog");
++    if(giu && log){ if(a && a !== document.getElementById("jvaText") && log.contains(a)) a.scrollIntoView({ block: "nearest" }); else log.scrollTop = log.scrollHeight; }   // v168
+   }
+   vv.addEventListener("resize", function(){ adatta(true); }); vv.addEventListener("scroll", function(){ adatta(false); });
+   document.addEventListener("focusin", function(e){ if(e.target && e.target.id === "jvaText"){ setTimeout(function(){ adatta(true); }, 60); setTimeout(function(){ adatta(true); }, 400); } });
+@@ -10363,7 +10364,21 @@
+         pensaSvg = pensaBox = null;
+       }
+     }
+-    window.addEventListener("resize", function(){ if(pensaSvg){ [pensaSvg, pensaBox].forEach(function(v){ if(v && v.parentNode) v.remove(); }); pensaSvg = pensaBox = null; pensa(true); } });
++    /* v168: il bordo «che respira» segue la chat quando la tastiera si apre o si chiude (prima restava alto): si ridisegna
++       sul posto, senza toglierlo e rimetterlo, così non lampeggia */
++    function ridisegna(){
++      if(!pensaSvg) return;
++      var box = riquadro(pensaEl), W = innerWidth, H = innerHeight;
++      if(!!box !== !!pensaBox){ [pensaSvg, pensaBox].forEach(function(v){ if(v && v.parentNode) v.remove(); }); pensaSvg = pensaBox = null; pensa(true); return; }
++      var d = box ? percorso(box.w + 2 * box.e, box.h + 2 * box.e, 0, box.r.map(function(x){ return x ? Math.max(0, x + box.e) : 0; })) : percorso(W, H, 1.5, forma());
++      pensaSvg.setAttribute("width", W); pensaSvg.setAttribute("height", H); pensaSvg.setAttribute("viewBox", "0 0 " + W + " " + H);
++      [].forEach.call(pensaSvg.querySelectorAll("g"), function(g){ if(box) g.setAttribute("transform", "translate(" + (box.x - box.e) + " " + (box.y - box.e) + ")"); });
++      [].forEach.call(pensaSvg.querySelectorAll("path"), function(q){ q.setAttribute("d", d); });
++    }
++    var tRid = [];
++    function ridisegnaPresto(){ tRid.forEach(clearTimeout); ridisegna(); requestAnimationFrame(ridisegna); tRid = [setTimeout(ridisegna, 120), setTimeout(ridisegna, 350)]; }
++    window.addEventListener("resize", ridisegnaPresto);
++    if(window.visualViewport){ visualViewport.addEventListener("resize", ridisegnaPresto); visualViewport.addEventListener("scroll", ridisegnaPresto); }
+     return { apri: apri, chiudi: chiudi, pensa: pensa, forma: forma };
+   })();
+ 
+@@ -10497,7 +10512,7 @@
+       }
+     }
+     [chat.querySelector(".grab"), chat.querySelector(".jva-head")].forEach(function(x){ x.addEventListener("touchstart", function(e){ if(e.target.closest("button")) return; inizio(e, false); }, { passive: true }); });
+-    log.addEventListener("touchstart", function(e){ inizio(e, true); }, { passive: true });
++    log.addEventListener("touchstart", function(e){ if(e.target.closest && e.target.closest("canvas, input, textarea, select, .padbox, form")) return; inizio(e, true); }, { passive: true });   // v168: firmare o compilare un modulo non chiude la chat
+     chat.addEventListener("touchmove", muovi, { passive: false });
+     chat.addEventListener("touchend", fine); chat.addEventListener("touchcancel", fine);
+   })();
+@@ -13079,7 +13094,21 @@
+         pensaSvg = pensaBox = null;
+       }
+     }
+-    window.addEventListener("resize", function(){ if(pensaSvg){ [pensaSvg, pensaBox].forEach(function(v){ if(v && v.parentNode) v.remove(); }); pensaSvg = pensaBox = null; pensa(true); } });
++    /* v168: il bordo «che respira» segue la chat quando la tastiera si apre o si chiude (prima restava alto): si ridisegna
++       sul posto, senza toglierlo e rimetterlo, così non lampeggia */
++    function ridisegna(){
++      if(!pensaSvg) return;
++      var box = riquadro(pensaEl), W = innerWidth, H = innerHeight;
++      if(!!box !== !!pensaBox){ [pensaSvg, pensaBox].forEach(function(v){ if(v && v.parentNode) v.remove(); }); pensaSvg = pensaBox = null; pensa(true); return; }
++      var d = box ? percorso(box.w + 2 * box.e, box.h + 2 * box.e, 0, box.r.map(function(x){ return x ? Math.max(0, x + box.e) : 0; })) : percorso(W, H, 1.5, forma());
++      pensaSvg.setAttribute("width", W); pensaSvg.setAttribute("height", H); pensaSvg.setAttribute("viewBox", "0 0 " + W + " " + H);
++      [].forEach.call(pensaSvg.querySelectorAll("g"), function(g){ if(box) g.setAttribute("transform", "translate(" + (box.x - box.e) + " " + (box.y - box.e) + ")"); });
++      [].forEach.call(pensaSvg.querySelectorAll("path"), function(q){ q.setAttribute("d", d); });
++    }
++    var tRid = [];
++    function ridisegnaPresto(){ tRid.forEach(clearTimeout); ridisegna(); requestAnimationFrame(ridisegna); tRid = [setTimeout(ridisegna, 120), setTimeout(ridisegna, 350)]; }
++    window.addEventListener("resize", ridisegnaPresto);
++    if(window.visualViewport){ visualViewport.addEventListener("resize", ridisegnaPresto); visualViewport.addEventListener("scroll", ridisegnaPresto); }
+     return { apri: apri, chiudi: chiudi, pensa: pensa, forma: forma };
+   })();
+ 
+@@ -13137,13 +13166,24 @@
+   }
+   // Tastiera del telefono (soprattutto Android): tiene lo slot di scrittura di Jarvis sempre sopra la tastiera.
+   var vv = window.visualViewport;
+-  function adattaTastiera(){
++  function adattaTastiera(e){
+     var chat = $("chat"); if(!chat || chat.hidden || !vv){ return; }
+     if(!window.matchMedia("(max-width:639px)").matches){ chat.style.height = ""; chat.style.top = ""; return; }
+     chat.style.height = vv.height + "px";
+     chat.style.top = (vv.offsetTop || 0) + "px";
+     chat.style.bottom = "auto";
+-    var log = $("chatLog"); if(log){ log.scrollTop = log.scrollHeight; }
++    if(e && e.type === "scroll") return;   // v168: lo spostamento della pagina non deve far saltare la chat in fondo
++    var log = $("chatLog"), a = document.activeElement;
++    if(!log) return;
++    if(a && a !== $("chatText") && log.contains(a)) nelLog(a, "center");   // si sta compilando il modulo: il campo resta visibile
++    else log.scrollTop = log.scrollHeight;
++  }
++  /* v168: scorre SOLO la chat (scrollIntoView su iPhone spostava tutta la pagina e la chat «saltava») */
++  function nelLog(x, dove){
++    var log = $("chatLog"); if(!log || !x || !log.contains(x)) return;
++    var r = x.getBoundingClientRect(), rl = log.getBoundingClientRect();
++    var t = log.scrollTop + r.top - rl.top - (dove === "center" ? Math.max(8, (rl.height - r.height) / 2) : 8);
++    try { log.scrollTo({ top: Math.max(0, t), behavior: "smooth" }); } catch(err){ log.scrollTop = Math.max(0, t); }
+   }
+   function sganciaTastiera(){ var chat = $("chat"); if(chat){ chat.style.height = ""; chat.style.top = ""; chat.style.bottom = ""; } }
+   if(vv){ vv.addEventListener("resize", adattaTastiera); vv.addEventListener("scroll", adattaTastiera); }
+@@ -13269,7 +13309,7 @@
+     }
+     var testa = [chat.querySelector(".grab"), chat.querySelector(".chat-head")];
+     testa.forEach(function(x){ x.addEventListener("touchstart", function(e){ if(e.target.closest("button")) return; inizio(e, false); }, { passive: true }); });
+-    log.addEventListener("touchstart", function(e){ inizio(e, true); }, { passive: true });
++    log.addEventListener("touchstart", function(e){ if(e.target.closest && e.target.closest("canvas, input, textarea, select, .padbox, form")) return; inizio(e, true); }, { passive: true });   // v168: firmare o compilare un modulo non chiude la chat
+     chat.addEventListener("touchmove", muovi, { passive: false });
+     chat.addEventListener("touchend", fine); chat.addEventListener("touchcancel", fine);
+   })();
+@@ -13940,7 +13980,7 @@
+   window.FIRMA.apriModulo = function(){ $("helpBtn").click(); setTimeout(apriModulo, 450); };
+   window.FIRMA.apriUscita = function(){ $("helpBtn").click(); setTimeout(apriUscita, 450); };
+   function apriModulo(){
+-    if(formAperto && document.body.contains(formAperto)){ formAperto.scrollIntoView({ behavior: "smooth", block: "start" }); return; }
++    if(formAperto && document.body.contains(formAperto)){ nelLog(formAperto, "start"); return; }
+     var s = F.stato(), tx = rigaBot();
+     var d = el("form", "card mini"); d.noValidate = true; formAperto = d;
+     d.innerHTML =
+@@ -13996,7 +14036,7 @@
+       }).catch(function(e2){ I.set(err, F.msgIt(e2)); err.hidden = false; b.disabled = false; I.set(b, "Invia ai rappresentanti"); });
+     });
+     scroll();
+-    setTimeout(function(){ d.scrollIntoView({ behavior: "smooth", block: "start" }); }, 80);
++    setTimeout(function(){ nelLog(d, "start"); }, 80);
+   }
+ 
+   function creaPad(cv, onInk){
+@@ -14436,7 +14476,7 @@
+ .qr-ov #qr{line-height:0}
+ .qr-ov #qr img,.qr-ov #qr canvas{display:block;image-rendering:pixelated}
+ .qr-ov .bar{width:100%;height:clamp(8px,1.3vh,16px);border-radius:99px;background:#e3e7f1;overflow:hidden}
+-.qr-ov .bar i{display:block;height:100%;width:100%;background:linear-gradient(90deg,#1d3a8a,#3b82f6);border-radius:99px;transform-origin:left center}
++.qr-ov .bar i{display:block;height:100%;width:100%;background:linear-gradient(90deg,#1d3a8a,#3b82f6);border-radius:99px}   /* v168: si accorcia con clip-path, la punta resta tonda */
+ .qr-ov.cp .bar i{background:linear-gradient(90deg,#0b1640,#e5323f)}
+ .qr-ov .cap{color:#475069;font-size:clamp(12px,1.35vw,22px);font-weight:700;text-align:center}
+ .qr-ov .veil{position:absolute;inset:0;border-radius:inherit;background:rgba(255,255,255,.95);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;color:#151923;text-align:center;padding:24px}
+@@ -14801,6 +14841,7 @@
+   };
+ 
+   /* ---------- QR a tutto schermo (presenze o contrappello) ---------- */
++  var rttMigliore = 9e9;   // v168: l'orologio del QR si corregge solo con le misure migliori (prima la barra saltava ogni 15 secondi)
+   var qd = null, offset = 0, codici = {}, qr = null, lato = 0, ultimoPasso = -1, errori = 0, ultimoOk = 0, cpOra = 0, giroId = 0, timerQr = null;
+   function misura(){
+     var land = innerWidth > innerHeight;
+@@ -14834,8 +14875,9 @@
+   }
+   function velo(t, s){ $("veil").hidden = !t; if(t){ $("veilT").textContent = t; $("veilS").textContent = s || ""; } }
+   function usaDati(r, t0, t1){
++      var rtt = t1 > t0 ? t1 - t0 : 9e9, nuovo = r.ora - (t0 + t1) / 2, buona = !qd || rtt <= rttMigliore + 60, deriva = Math.abs(nuovo - offset) > 1500;
++      if(buona || deriva){ offset = nuovo; rttMigliore = buona ? Math.min(rtt, rttMigliore) : rtt; }
+       qd = r; errori = 0; ultimoOk = t1;
+-      offset = r.ora - (t0 + t1) / 2;
+       codici = {}; r.codici.forEach(function(c){ codici[c[0]] = c[1]; });
+       $("ovNome").textContent = r.nome;
+       $("ovSub").textContent = "Gruppo " + nomeG(r.gruppo) + " · " + dataLunga(r.data);
+@@ -14870,7 +14912,7 @@
+     if(id !== giroId) return;
+     if(qd){
+       var ora = Date.now() + offset, passo = Math.floor(ora / qd.passoMs), frac = (ora % qd.passoMs) / qd.passoMs;
+-      $("bar").style.transform = "scaleX(" + (1 - frac).toFixed(4) + ")";
++      $("bar").style.clipPath = "inset(0 " + (frac * 100).toFixed(2) + "% 0 0 round 99px)";   // v168: niente punta schiacciata
+       if(passo !== ultimoPasso){
+         ultimoPasso = passo;
+         var c = codici[passo];
+@@ -14884,7 +14926,7 @@
+     requestAnimationFrame(function(){ giro(id); });
+   }
+   function apriQr(cp, sottoMorph, qrPronto, t0, inArrivo){
+-    cpOra = cp || 0; qd = null; qr = null; lato = 0; $("qr").innerHTML = ""; velo("");
++    cpOra = cp || 0; qd = null; qr = null; lato = 0; rttMigliore = 9e9; $("qr").innerHTML = ""; velo("");
+     $("qr").style.width = $("qr").style.height = misura() + "px";   // il posto del QR c'è da subito
+     $("qrOv").querySelector(".qcard").classList.add("vuota");
+     var ov = $("qrOv"); ov.classList.toggle("cp", !!cpOra);
+@@ -15590,7 +15632,8 @@
+   function adatta(giu){
+     if(j.hidden || !window.matchMedia("(max-width:639px)").matches){ j.style.top = ""; j.style.height = ""; j.style.bottom = ""; return; }
+     j.style.top = (vv.offsetTop || 0) + "px"; j.style.height = vv.height + "px"; j.style.bottom = "auto";
+-    if(giu){ var log = document.getElementById("jvaLog"); if(log) log.scrollTop = log.scrollHeight; }
++    var a = document.activeElement, log = document.getElementById("jvaLog");
++    if(giu && log){ if(a && a !== document.getElementById("jvaText") && log.contains(a)) a.scrollIntoView({ block: "nearest" }); else log.scrollTop = log.scrollHeight; }   // v168
+   }
+   vv.addEventListener("resize", function(){ adatta(true); }); vv.addEventListener("scroll", function(){ adatta(false); });
+   document.addEventListener("focusin", function(e){ if(e.target && e.target.id === "jvaText"){ setTimeout(function(){ adatta(true); }, 60); setTimeout(function(){ adatta(true); }, 400); } });
+@@ -16177,7 +16220,21 @@
+         pensaSvg = pensaBox = null;
+       }
+     }
+-    window.addEventListener("resize", function(){ if(pensaSvg){ [pensaSvg, pensaBox].forEach(function(v){ if(v && v.parentNode) v.remove(); }); pensaSvg = pensaBox = null; pensa(true); } });
++    /* v168: il bordo «che respira» segue la chat quando la tastiera si apre o si chiude (prima restava alto): si ridisegna
++       sul posto, senza toglierlo e rimetterlo, così non lampeggia */
++    function ridisegna(){
++      if(!pensaSvg) return;
++      var box = riquadro(pensaEl), W = innerWidth, H = innerHeight;
++      if(!!box !== !!pensaBox){ [pensaSvg, pensaBox].forEach(function(v){ if(v && v.parentNode) v.remove(); }); pensaSvg = pensaBox = null; pensa(true); return; }
++      var d = box ? percorso(box.w + 2 * box.e, box.h + 2 * box.e, 0, box.r.map(function(x){ return x ? Math.max(0, x + box.e) : 0; })) : percorso(W, H, 1.5, forma());
++      pensaSvg.setAttribute("width", W); pensaSvg.setAttribute("height", H); pensaSvg.setAttribute("viewBox", "0 0 " + W + " " + H);
++      [].forEach.call(pensaSvg.querySelectorAll("g"), function(g){ if(box) g.setAttribute("transform", "translate(" + (box.x - box.e) + " " + (box.y - box.e) + ")"); });
++      [].forEach.call(pensaSvg.querySelectorAll("path"), function(q){ q.setAttribute("d", d); });
++    }
++    var tRid = [];
++    function ridisegnaPresto(){ tRid.forEach(clearTimeout); ridisegna(); requestAnimationFrame(ridisegna); tRid = [setTimeout(ridisegna, 120), setTimeout(ridisegna, 350)]; }
++    window.addEventListener("resize", ridisegnaPresto);
++    if(window.visualViewport){ visualViewport.addEventListener("resize", ridisegnaPresto); visualViewport.addEventListener("scroll", ridisegnaPresto); }
+     return { apri: apri, apriRosso: apriRosso, chiudi: chiudi, pensa: pensa, forma: forma };
+   })();
+   window.BORDO_ROSSO = function(o, el){ return BORDO.apriRosso(o, el); };
+@@ -16312,7 +16369,7 @@
+       }
+     }
+     [chat.querySelector(".grab"), chat.querySelector(".jva-head")].forEach(function(x){ x.addEventListener("touchstart", function(e){ if(e.target.closest("button")) return; inizio(e, false); }, { passive: true }); });
+-    log.addEventListener("touchstart", function(e){ inizio(e, true); }, { passive: true });
++    log.addEventListener("touchstart", function(e){ if(e.target.closest && e.target.closest("canvas, input, textarea, select, .padbox, form")) return; inizio(e, true); }, { passive: true });   // v168: firmare o compilare un modulo non chiude la chat
+     chat.addEventListener("touchmove", muovi, { passive: false });
+     chat.addEventListener("touchend", fine); chat.addEventListener("touchcancel", fine);
+   })();
