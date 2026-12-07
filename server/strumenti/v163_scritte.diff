@@ -1,5 +1,5 @@
 --- /home/claude/v162/Codice.gs	2026-12-07 12:26:30.361580266 +0100
-+++ /home/claude/v163/Codice.gs	2026-12-07 12:30:08.348407192 +0100
++++ /home/claude/v163/Codice.gs	2026-12-07 12:30:41.726253849 +0100
 @@ -7571,8 +7571,7 @@
  .sg-b b{font-size:.98rem;line-height:1.25}
  .sg-b .sg-t{font-size:.8rem;color:var(--muted)}
@@ -15,16 +15,29 @@
          <button type="button" data-nlg="Entrambi" aria-pressed="false">Pari e dispari</button>
        </div>
 -      <div class="sugg-cal" id="nlSugg" hidden><span class="sg-h">Dal calendario · tocca per sceglierla</span><div class="sg-l" id="nlSuggL" role="list"></div><p class="sg-nota" id="nlSuggNota" hidden>La lezione contornata in verde è quella selezionata</p></div>
-+      <div class="sugg-cal" id="nlSugg" hidden><span class="sg-h">Dal calendario · tocca per sceglierla</span><div class="sg-l" id="nlSuggL" role="list"></div><p class="sg-nota" id="nlSuggNota" hidden>Clicca sulla prossima lezione per crearla</p></div>
++      <div class="sugg-cal" id="nlSugg"><span class="sg-h">Dal calendario · tocca per sceglierla</span><div class="sg-l" id="nlSuggL" role="list"><span class="sg-t">Carico le lezioni del calendario…</span></div><p class="sg-nota" id="nlSuggNota">Clicca sulla prossima lezione per crearla</p></div>
        <p class="small cal-auto" id="nlCal" hidden></p>
        <div class="grid2" id="nlCampi">
          <div class="field"><label for="nlNome">Nome lezione</label><input id="nlNome" list="nomiPrec" placeholder="Es. Immunologia" autocomplete="off" maxlength="80"></div>
-@@ -8707,7 +8706,7 @@
+@@ -8689,7 +8688,7 @@
+     calUlt = ""; guardaCalendario();
+   }
+   function suggerimenti(){
+-    call("suggerimentiLezione").then(function(lista){ suggLista = lista || []; autoGruppoNl(); mostraSugg(); }).catch(function(){ $("nlSugg").hidden = true; });
++    call("suggerimentiLezione").then(function(lista){ suggLista = lista || []; autoGruppoNl(); mostraSugg(); }).catch(function(){ suggLista = []; mostraSugg(); });   // v163: calendario non raggiungibile
+   }
+   /* Nuova lezione: se la prossima lezione del rappresentante (del suo gruppo o in comune) è in comune, si parte da «Pari e dispari»;
+      altrimenti dal suo gruppo. Smette di cambiare da solo appena il rappresentante sceglie a mano. */
+@@ -8707,9 +8706,10 @@
        suggSel = "";
        if(solo){ $("nlNome").value = ""; $("nlData").value = ""; if(lista.length) scegliSugg(lista[0]); }   // ai rappresentanti: già scelta la prossima
      }
 -    nota.hidden = !suggSel;
-+    nota.hidden = !lista.length;   // v163: l'invito si vede quando c'è una lezione da scegliere
++    nota.hidden = suggLista !== null && !lista.length;   // v163: la scritta gialla c'è subito; sparisce solo se nel calendario non c'è niente
      $("nlBtn").disabled = solo && !suggSel;
-     if(!suggLista || !suggLista.length){
+-    if(!suggLista || !suggLista.length){
++    if(suggLista === null){ box.hidden = false; l.appendChild(el("span", "sg-t", "Carico le lezioni del calendario…")); return; }   // ancora in arrivo
++    if(!suggLista.length){
        box.hidden = !solo;
+       if(solo) l.appendChild(el("p", "sg-vuoto", "Nessuna lezione del calendario da creare adesso."));
+       return;
