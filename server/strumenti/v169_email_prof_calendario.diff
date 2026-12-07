@@ -1,0 +1,42 @@
+--- /home/claude/v168/Codice.gs	2026-12-07 19:33:42.855068684 +0100
++++ /home/claude/v169/Codice.gs	2026-12-07 19:44:39.969646254 +0100
+@@ -8816,14 +8816,16 @@
+     // SUBITO: la lezione compare e si apre il riquadro del professore; il salvataggio gira in sottofondo.
+     // Il codice lo genera la pagina (20 caratteri esadecimali, come il server); il server lo accetta solo se è libero.
+     var id = ""; try { var a = new Uint8Array(10); crypto.getRandomValues(a); id = Array.prototype.map.call(a, function(x){ return ("0" + x.toString(16)).slice(-2); }).join(""); } catch(x){ id = ""; }
+-    var l = { id: id || ("tmp" + Date.now()), nome: nome.replace(/\\s+/g, " "), data: data, aperta: true, gruppo: nlGruppo, prof: "", profSuggerito: "", soloQr: soloQr, firme: 0, richieste: 0, creata: Date.now(), serveProf: true };
++    var calMail = mailDelCalendario(nome, data);   // v169: l'email del professore del calendario, già scritta (nome.cognome@unifg.it)
++    var l = { id: id || ("tmp" + Date.now()), nome: nome.replace(/\\s+/g, " "), data: data, aperta: true, gruppo: nlGruppo, prof: "", profSuggerito: calMail, soloQr: soloQr, firme: 0, richieste: 0, creata: Date.now(), serveProf: true };
+     var vecchioId = l.id;
+     l.salvata = call("creaLezione", nome, data, nlGruppo, soloQr, id).then(function(v){
+       if(v.id !== vecchioId){   // il server ha scelto un altro codice: aggiorno tutto
+         document.querySelectorAll('[data-ready="' + vecchioId + '"]').forEach(function(z){ z.dataset.ready = v.id; });
+       }
+       Object.keys(v).forEach(function(k){ l[k] = v[k]; });
+-      if(v.profSuggerito && !$("profModal").hidden && !$("profMail2").value) $("profMail2").value = v.profSuggerito;
++      if(calMail) l.profSuggerito = calMail;   // v169: vale prima quella del calendario
++      if(l.profSuggerito && !$("profModal").hidden && !$("profMail2").value) $("profMail2").value = l.profSuggerito;
+       renderLessons();
+       document.querySelectorAll('[data-ready="' + l.id + '"]').forEach(function(card){ var ar = card.querySelector(".ready-area"); if(ar){ ar.innerHTML = ""; renderLink(ar, l); } });
+       return l;
+@@ -8846,6 +8848,20 @@
+     if(l.soloQr) mostra(); else chiediProf(l, mostra);   // con il link: prima l'email del professore per la sua area
+   });
+ 
++  /* v169: dal docente del calendario l'email istituzionale nome.cognome@unifg.it (senza titoli, accenti, spazi e apostrofi) */
++  function emailDaDocente(t){
++    var n = String(t || "").split(/[,;]/)[0] || "";
++    var w = n.normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").toLowerCase().replace(/['’]/g, "").split(/\\s+/)
++      .map(function(x){ return x.replace(/[^a-z]/g, ""); })
++      .filter(function(x){ return x && !/^(prof|profssa|professore|professoressa|dott|dottssa|dottore|dottoressa|dr)$/.test(x); });
++    return w.length >= 2 ? w[0] + "." + w.slice(1).join("") + "@unifg.it" : "";
++  }
++  function mailDelCalendario(nome, data){
++    if(!suggLista) return "";
++    var s = suggLista.filter(function(x){ return suggSel && chiaveSugg(x) === suggSel; })[0]
++         || suggLista.filter(function(x){ return x.data === data && stessaLez(nome, x.nome); })[0];
++    return s && s.docente ? emailDaDocente(s.docente) : "";
++  }
+   /* lezioni del calendario: si creano solo da 5 minuti prima dell'inizio (lo controlla anche il server) */
+   function lettereN(s){ return String(s || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").toLowerCase().replace(/[^a-z]/g, ""); }
+   var GENERICHE = { lezione: 1, lezioni: 1, laboratorio: 1, esercitazione: 1, esercitazioni: 1, seminario: 1, attivita: 1, didattica: 1, integrativa: 1, modulo: 1, corso: 1 };
