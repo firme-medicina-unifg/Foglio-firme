@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf31';
+const VERSIONE = 'cf32';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -1747,6 +1747,13 @@ function lezApertaV2(lez) {
   if (lez.scaduta) throw new Errore(MSG_LINK_SCADUTO);
   if (!lez.aperta) throw new Errore(MSG_CHIUSE);
 }
+// cf32 (7/12): appena parte il contrappello il link della lezione non vale più: chi lo apre vede «CONTRAPPELLO IN CORSO»
+const MSG_CP_IN_CORSO = 'CONTRAPPELLO IN CORSO: il link della lezione non vale più. Si firma solo inquadrando il QR proiettato in aula.';
+async function cpInCorsoV2(db, id) { return (await cpListaFirmaV2(db, id)).some(cpApertoV2); }
+async function lezApertaFirmaV2(x, lez) {
+  if (await cpInCorsoV2(x.db, lez.id)) throw new Errore(MSG_CP_IN_CORSO, 'CP_IN_CORSO');
+  lezApertaV2(lez);
+}
 async function incognitoV2(x, d, lez, cosa) {
   if (d && d.priv === true) {
     await registraV2(x.db, x.email, 'Firma bloccata: incognito', cosa + ' ' + lez.nome + ' · ' + x.email + ' ha provato a firmare da una finestra in incognito');
@@ -1863,7 +1870,7 @@ const FIRMA_V2 = {
     const lez = await lezFirmaV2(x, d.l);
     await incognitoV2(x, d, lez, d.cp ? 'Contrappello' : 'Firma');
     if (d.cp) return verificaCpV2(x, lez, d);
-    lezApertaV2(lez);
+    await lezApertaFirmaV2(x, lez);
     await richiediQrV2(x, lez, d.pass);
     const matricola = alias(x.c.stato, d.matricola);
     await nonToltoV2(x, lez, matricola);
@@ -1880,7 +1887,7 @@ const FIRMA_V2 = {
       if (g && g.stessa) { const m = await miaFirmaV2(x, lez.id); return { nome: m ? m.nome : '', email: x.email, mail: false, limite: true, cf: 1, v2: 1, t: { prima: 0, fila: 0, foglio: 0, tot: Date.now() - arrivo } }; }
     }
     limitaMem('firma', x.email, 10, 600);
-    lezApertaV2(lez);
+    await lezApertaFirmaV2(x, lez);
     await richiediQrV2(x, lez, d.pass);   // cf22: lezione «solo QR» (come richiediQr_ del foglio)
     const matricola = alias(x.c.stato, d.matricola);
     if (!/^[A-Z0-9]{3,20}$/.test(matricola)) throw new Errore('Matricola non valida: solo cifre e lettere.');
@@ -1904,6 +1911,7 @@ const FIRMA_V2 = {
       throw e;
     }
     if (!r.meta || !r.meta.changes) {
+      if (await cpInCorsoV2(x.db, lez.id)) throw new Errore(MSG_CP_IN_CORSO, 'CP_IN_CORSO');
       const l2 = await trovaLezioneV2(x.db, lez.id);
       throw new Errore(l2.scaduta ? MSG_LINK_SCADUTO : MSG_CHIUSE);
     }
@@ -1995,6 +2003,7 @@ async function apriV2(x, a, arrivo) {
     if (esito === 'falso') await registraV2(x.db, x.email, 'QR falso', 'codice QR non valido per ' + lez.nome);
   }
   const info = await infoPaginaV2(x, lez, esito, pass);
+  if (await cpInCorsoV2(x.db, lez.id)) { info.cpInCorso = true; info.aperta = false; return fuori(info, {}); }   // cf32: link inutile durante il contrappello
   const mia = await miaFirmaV2(x, lez.id);
   if (mia) info.firmato = { uscita: mia.uscita, nome: mia.nome };
   return fuori(info, {});

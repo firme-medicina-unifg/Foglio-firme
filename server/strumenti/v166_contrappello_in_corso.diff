@@ -1,0 +1,10 @@
+--- /home/claude/v165/Codice.gs	2026-12-07 19:13:14.403640644 +0100
++++ /home/claude/v166/Codice.gs	2026-12-07 19:21:53.026684193 +0100
+@@ -12543,6 +12543,7 @@
+         return;
+       }
+     }
++    else if(r.cpInCorso){ stop("CONTRAPPELLO IN CORSO", "Il link della lezione non vale più: il professore ha avviato il contrappello. Si firma solo inquadrando con la fotocamera il QR proiettato in aula."); return; }   // v166
+     else if(r.firmato){ giaFirmato(r.firmato, r); return; }
+     else if(r.scaduta){ stop("Link scaduto", "Il link per firmare vale {m} minuti dalla creazione ed è scaduto. Se eri in aula e non hai fatto in tempo, scrivi ai rappresentanti.", { m: r.linkMin || 40 }); return; }
+     else if(!r.aperta){ stop("Firme chiuse", "Le firme per questa lezione non sono aperte in questo momento."); return; }

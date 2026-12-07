@@ -69,6 +69,19 @@ await ins('v2', '');
 h = await pagina('/riservata/?f=x'); v(h.includes('var CFG={"api"') && !h.includes('"v2":1'), 'riservata senza v2');
 h = await pagina('/'); v(!h.includes('"v2":1'), 'firma senza v2');
 await ins('v2', '1');
+// 6) cf32: contrappello in corso → il link della lezione non vale più («CONTRAPPELLO IN CORSO»)
+r = await pag('luca', 'apri', { l: id }); v(r.ok && !JSON.parse(r.ok.pre).cpInCorso, 'prima del contrappello niente avviso');
+const cpP = x => env.DB.prepare('INSERT OR REPLACE INTO proprieta (k, v) VALUES (?, ?)').bind('CP_' + id, JSON.stringify([x])).run();
+await cpP({ n: 1, inizio: ORA, m: 0 });   // come avviaContrappello, ma la lezione resta aperta: il blocco vale lo stesso
+ORA += 4000;   // le memorie di 2-3 secondi (lezione e contrappelli) scadono
+r = await pag('luca', 'apri', { l: id }); i = JSON.parse(r.ok.pre); v(i.cpInCorso === true && i.aperta === false, 'apri: contrappello in corso ' + r.ok.pre.slice(0, 160));
+r = await pag('anna', 'infoLezione', [id, '', '', '']); v(r.ok && r.ok.cpInCorso === true, 'infoLezione: contrappello in corso');
+const fGio = firma('anna', { l: id, nome: 'Gio', cognome: 'Neri', matricola: '000008', idem: 'idemgio00000000000' });
+r = await pag('gio', 'verificaStudente', [fGio]); v(r.codice === 'CP_IN_CORSO' && /CONTRAPPELLO IN CORSO/.test(r.err), 'verifica bloccata: ' + JSON.stringify(r).slice(0, 160));
+r = await pag('gio', 'invia', [fGio]); v(r.codice === 'CP_IN_CORSO', 'firma bloccata (anche se la lezione è ancora aperta): ' + JSON.stringify(r).slice(0, 160));
+v(!(await env.DB.prepare("SELECT 1 FROM registro WHERE lez = ? AND email = ?").bind(id, E.gio).first()), 'nessuna firma scritta');
+await cpP({ n: 1, inizio: ORA - 8000, fine: ORA, m: 0 }); ORA += 4000;
+r = await pag('luca', 'apri', { l: id }); v(r.ok && !JSON.parse(r.ok.pre).cpInCorso, 'contrappello chiuso: niente avviso');
 // 5) il postino sa se lo scambio è fatto
 let pp = await W.postaDaMandare(env, 5); v(pp.v2 === true, 'postino v2 acceso');
 await ins('v2', ''); pp = await W.postaDaMandare(env, 5); v(pp.v2 === false, 'postino v2 spento'); await ins('v2', '1');
