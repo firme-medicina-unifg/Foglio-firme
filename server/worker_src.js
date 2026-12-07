@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf32';
+const VERSIONE = 'cf33';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -1749,9 +1749,14 @@ function lezApertaV2(lez) {
 }
 // cf32 (7/12): appena parte il contrappello il link della lezione non vale più: chi lo apre vede «CONTRAPPELLO IN CORSO»
 const MSG_CP_IN_CORSO = 'CONTRAPPELLO IN CORSO: il link della lezione non vale più. Si firma solo inquadrando il QR proiettato in aula.';
-async function cpInCorsoV2(db, id) { return (await cpListaFirmaV2(db, id)).some(cpApertoV2); }
+// cf33: a contrappello chiuso chi apre il link vede «CONTRAPPELLO GIÀ EFFETTUATO»
+const MSG_CP_FATTO = 'CONTRAPPELLO GIÀ EFFETTUATO: il link della lezione non vale più.';
+/** '' (nessun contrappello) | 'corso' (QR aperto) | 'fatto' (tutti chiusi). */
+async function cpStatoV2(db, id) { const l = await cpListaFirmaV2(db, id); return l.some(cpApertoV2) ? 'corso' : (l.length ? 'fatto' : ''); }
+function erroreCpV2(st) { return st === 'corso' ? new Errore(MSG_CP_IN_CORSO, 'CP_IN_CORSO') : new Errore(MSG_CP_FATTO, 'CP_FATTO'); }
 async function lezApertaFirmaV2(x, lez) {
-  if (await cpInCorsoV2(x.db, lez.id)) throw new Errore(MSG_CP_IN_CORSO, 'CP_IN_CORSO');
+  const st = await cpStatoV2(x.db, lez.id);
+  if (st) throw erroreCpV2(st);
   lezApertaV2(lez);
 }
 async function incognitoV2(x, d, lez, cosa) {
@@ -1911,7 +1916,8 @@ const FIRMA_V2 = {
       throw e;
     }
     if (!r.meta || !r.meta.changes) {
-      if (await cpInCorsoV2(x.db, lez.id)) throw new Errore(MSG_CP_IN_CORSO, 'CP_IN_CORSO');
+      const cst = await cpStatoV2(x.db, lez.id);
+      if (cst) throw erroreCpV2(cst);
       const l2 = await trovaLezioneV2(x.db, lez.id);
       throw new Errore(l2.scaduta ? MSG_LINK_SCADUTO : MSG_CHIUSE);
     }
@@ -2003,7 +2009,8 @@ async function apriV2(x, a, arrivo) {
     if (esito === 'falso') await registraV2(x.db, x.email, 'QR falso', 'codice QR non valido per ' + lez.nome);
   }
   const info = await infoPaginaV2(x, lez, esito, pass);
-  if (await cpInCorsoV2(x.db, lez.id)) { info.cpInCorso = true; info.aperta = false; return fuori(info, {}); }   // cf32: link inutile durante il contrappello
+  const cst = await cpStatoV2(x.db, lez.id);
+  if (cst) { if (cst === 'corso') info.cpInCorso = true; else info.cpEffettuato = true; info.aperta = false; return fuori(info, {}); }   // cf32-33: link inutile da quando parte il contrappello
   const mia = await miaFirmaV2(x, lez.id);
   if (mia) info.firmato = { uscita: mia.uscita, nome: mia.nome };
   return fuori(info, {});

@@ -81,7 +81,9 @@ r = await pag('gio', 'verificaStudente', [fGio]); v(r.codice === 'CP_IN_CORSO' &
 r = await pag('gio', 'invia', [fGio]); v(r.codice === 'CP_IN_CORSO', 'firma bloccata (anche se la lezione è ancora aperta): ' + JSON.stringify(r).slice(0, 160));
 v(!(await env.DB.prepare("SELECT 1 FROM registro WHERE lez = ? AND email = ?").bind(id, E.gio).first()), 'nessuna firma scritta');
 await cpP({ n: 1, inizio: ORA - 8000, fine: ORA, m: 0 }); ORA += 4000;
-r = await pag('luca', 'apri', { l: id }); v(r.ok && !JSON.parse(r.ok.pre).cpInCorso, 'contrappello chiuso: niente avviso');
+r = await pag('luca', 'apri', { l: id }); i = JSON.parse(r.ok.pre); v(!i.cpInCorso && i.cpEffettuato === true && i.aperta === false, 'contrappello chiuso: già effettuato');
+r = await pag('gio', 'invia', [fGio]); v(r.codice === 'CP_FATTO' && /GIÀ EFFETTUATO/.test(r.err), 'firma dopo il contrappello: ' + JSON.stringify(r).slice(0, 160));
+r = await pag('gio', 'verificaStudente', [fGio]); v(r.codice === 'CP_FATTO', 'verifica dopo il contrappello');
 // 5) il postino sa se lo scambio è fatto
 let pp = await W.postaDaMandare(env, 5); v(pp.v2 === true, 'postino v2 acceso');
 await ins('v2', ''); pp = await W.postaDaMandare(env, 5); v(pp.v2 === false, 'postino v2 spento'); await ins('v2', '1');
