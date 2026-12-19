@@ -1,0 +1,15 @@
+# Configurazione del Worker «script-firme» (Script, foglio firme): la usa Cloudflare Workers Builds a ogni push su questo ramo.
+# worker.js è già costruito (pagine dentro) con server/build.js dal ramo main + Codice.gs.
+name = "script-firme"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+keep_vars = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "script-firme"
+database_id = "b781581a-15f8-41b5-8633-f59c1ae7bdd9"
+
+[triggers]
+crons = ["*/5 * * * *"]
