@@ -32,7 +32,7 @@ v((await chiama(OWNER, 'profDati', [id])).ok, 'proprietario sì');
 v((await chiama(PROF, 'adminDati')).codice === 'NON_ADMIN', 'prof non entra nell\'area riservata');
 r = await chiama(PROF, 'profDati', [id]);
 const pd = r.ok;
-v(pd.iscritti === 3 && pd.firme === 0 && pd.restanti === 1 && pd.cpDa === pd.ora - 0 + 30 * MIN - (pd.ora - (ORA)) && pd.qrPronto.codici.length === 42 && pd.qrPronto.base === 'https://x.dev/?f=AKfycbyMDpKsNIQHZ7FkmWdZuUFmAM0nVY86Nu1LbCH1PC0gcWp-Ks4Hh7GDWhcgrWWxZx1J-A&l=' + id + '&q=' && pd.qrProntoCp.base.endsWith('&c=1&q=') && pd.invioA === PROF, JSON.stringify(pd).slice(0, 500));
+v(pd.iscritti === 3 && pd.firme === 0 && pd.restanti === 1 && pd.cpDa === pd.ora - 0 + 10 * MIN - (pd.ora - (ORA)) && pd.qrPronto.codici.length === 42 && pd.qrPronto.base === 'https://x.dev/?f=AKfycbyMDpKsNIQHZ7FkmWdZuUFmAM0nVY86Nu1LbCH1PC0gcWp-Ks4Hh7GDWhcgrWWxZx1J-A&l=' + id + '&q=' && pd.qrProntoCp.base.endsWith('&c=1&q=') && pd.invioA === PROF, JSON.stringify(pd).slice(0, 500));
 // i codici del QR sono quelli che la firma accetta
 const [passo, cod] = pd.qrPronto.codici[1];
 v(await W.qrOk(c, id, cod, ORA), 'codice QR valido per la firma');
@@ -57,9 +57,9 @@ r = await chiama(PROF, 'profApriFirme', [id, false]); v(r.err && /bloccate apert
 ORA += 21 * MIN;
 r = await chiama(PROF, 'profApriFirme', [id, false]); v(r.ok && !r.ok.aperta, 'chiusa');
 r = await chiama(PROF, 'profApriFirme', [id, true]); v(r.ok && r.ok.aperta, 'riaperta');
-// contrappello: troppo presto per il prof (30 min dalla creazione)
+// contrappello: troppo presto per il prof (10 min dalla creazione, cf36)
 ORA -= 12 * MIN;
-r = await chiama(PROF, 'avviaContrappello', [id]); v(r.err && /si può fare dalle 11:30/.test(r.err), 'troppo presto ' + JSON.stringify(r));
+r = await chiama(PROF, 'avviaContrappello', [id]); v(r.err && /si può fare dalle 11:10/.test(r.err), 'troppo presto ' + JSON.stringify(r));
 ORA += 22 * MIN;   // 11:31
 r = await chiama(PROF, 'avviaContrappello', [id]);
 v(r.ok && r.ok.n === 1 && r.ok.qr && r.ok.qr.cp === 1 && r.ok.qr.codici.length === 28 && r.ok.bloccoMs === 60000, JSON.stringify(r).slice(0, 200));

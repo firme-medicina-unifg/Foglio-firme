@@ -1,0 +1,13 @@
+--- Codice_v169.gs	2026-12-19 15:30:03.404898905 +0100
++++ src_zip/Script-sorgente/Codice.gs	2026-12-19 15:30:03.460263226 +0100
+@@ -7565,8 +7565,8 @@
+ .sg-b:hover,.sg-b:focus-visible{border-color:var(--ink)}
+ .sg-b:active{transform:scale(.97)}
+ .sg-b.sel{border-color:#22c55e;box-shadow:0 0 0 3px rgba(34,197,94,.3)}
+-.sugg-cal .sg-nota{margin:0;font-size:.8rem;font-weight:700;color:#c99a06}
+-@media (prefers-color-scheme: dark){.sugg-cal .sg-nota{color:#facc15}}
++.sugg-cal .sg-nota{margin:0;align-self:flex-start;padding:6px 12px;border-radius:10px;font-size:.8rem;font-weight:700;color:#a87f00;background:rgba(250,204,21,.14);border:1px solid rgba(234,179,8,.45);box-shadow:0 0 14px rgba(250,204,21,.45),inset 0 0 8px rgba(250,204,21,.18);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
++@media (prefers-color-scheme: dark){.sugg-cal .sg-nota{color:#facc15;background:rgba(250,204,21,.10);border-color:rgba(250,204,21,.40);box-shadow:0 0 16px rgba(250,204,21,.35),inset 0 0 8px rgba(250,204,21,.12)}}
+ .sugg-cal .sg-vuoto{margin:0;font-size:.85rem;font-weight:700;color:var(--muted)}
+ .sg-b b{font-size:.98rem;line-height:1.25}
+ .sg-b .sg-t{font-size:.8rem;color:var(--muted)}

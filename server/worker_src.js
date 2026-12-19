@@ -12,7 +12,7 @@
  * Da cf2 anche l'apertura della pagina («apri», con il QR) e «verificaStudente», sempre e solo nei casi normali.
  */
 
-const VERSIONE = 'cf35';
+const VERSIONE = 'cf37';
 // cf12 (6/12): area riservata sul Worker (POST /v2), in modalità ombra: solo il proprietario, sulla copia del database.
 // cf11 (6/12): postino delle email. Il Worker mette le email in coda (tabella posta); il foglio, al giro di ogni minuto,
 // le prende (op «posta»), le spedisce con il suo account e conferma (op «postaFatto»). Google non riceve mai chiamate da fuori.
@@ -1281,7 +1281,7 @@ Object.assign(AREA_V2, {
   async apriArea(x) { return { versione: VERSIONE, logo: await logoV2(x.db), io: x.email, pre: null, vecchi: '' }; }
 });
 /* --- cf15: l'area del professore sul Worker (come profDati/profFirme/qrDati/contrappello/«Firma qui» del foglio) --- */
-const CP_MAX = 1, CP_BLOCCO_MIN = 1, CP_MARGINE_MIN = 0, CP_MARGINE_VECCHIO = 2, CP_DOPO_MIN = 30, FIRME_A_RATE = 40, TOLTO_SEC = 21600;
+const CP_MAX = 1, CP_BLOCCO_MIN = 1, CP_MARGINE_MIN = 0, CP_MARGINE_VECCHIO = 2, CP_DOPO_MIN = 10, FIRME_A_RATE = 40, TOLTO_SEC = 21600;
 const MSG_TOLTO = 'Il professore ti ha tolto dall\'elenco di questa lezione: per questa lezione risulti assente. Se è un errore, parlane con il professore o con i rappresentanti.';
 function chiaveCp(id, n) { return String(id) + '~c' + String(n); }
 function margineCp(c) { return (c && typeof c.m === 'number' && c.m >= 0) ? c.m : CP_MARGINE_VECCHIO; }
@@ -1600,6 +1600,8 @@ const PROF_V2 = {
       if (lez.data !== oggiRoma()) throw new Errore('L\'orario di uscita si indica solo il giorno della lezione.');
       const ora = roma(Date.now()).ora;
       if (minuti(uscita) < minuti(ora) - 1) throw new Errore('L\'orario di uscita deve essere da adesso in poi: ora sono le ' + ora + '. Non si può indicare un orario già passato.');
+      const da = uscitaDa(lez);
+      if (da && minuti(uscita) < minuti(roma(da).ora)) throw new Errore(msgUscitaPresto(da));
     }
     const g = lez.gruppo, elenco = await studentiV2(db, g), st = x.c.stato || {};
     if (!elenco.length) throw new Errore('L\'elenco della classe è vuoto: avvisi i rappresentanti.');
@@ -1810,6 +1812,9 @@ function firmaStudente(f) {
   if (f.length > MAX_FIRMA) throw new Errore('Firma troppo grande: cancella e rifalla più piccola.');
   return f;
 }
+const USCITA_DOPO_MIN = 30;   // cf36: l'uscita si indica solo da 30 minuti dopo la creazione della lezione
+function uscitaDa(lez) { const da = lez && lez.creata ? lez.creata + USCITA_DOPO_MIN * 60000 : 0; return da && roma(da).data === lez.data ? da : 0; }
+function msgUscitaPresto(da) { return 'L\'orario di uscita si può indicare dalle ' + roma(da).ora + ' in poi (' + USCITA_DOPO_MIN + ' minuti dopo l\'inizio della lezione): chi esce prima, per questa lezione risulta assente.'; }
 function uscitaStudente(lez, v) {
   const t = String(v || '').trim().replace('.', ':');
   if (!t) return '';
@@ -1819,6 +1824,9 @@ function uscitaStudente(lez, v) {
   if (lez.data !== oggiRoma()) throw new Errore('L\'orario di uscita si indica solo il giorno della lezione. Per correzioni scrivi ai rappresentanti.');
   const ora = roma(Date.now()).ora;
   if (minuti(u) < minuti(ora) - 1) throw new Errore('L\'orario di uscita deve essere da adesso in poi: ora sono le ' + ora + '. Non si può indicare un orario già passato.');
+  // cf36: un'uscita nei primi USCITA_DOPO_MIN minuti non dà presenza (prima ci si garantiva mezz'ora senza essere in aula)
+  const da = uscitaDa(lez);
+  if (da && minuti(u) < minuti(roma(da).ora)) throw new Errore(msgUscitaPresto(da));
   return u;
 }
 async function erroreGiaV2(x, chi, matricola, lez, cp) {
